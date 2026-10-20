@@ -1,6 +1,6 @@
 [project]
 name = "crczp-topology-definition"
-version = "2.2.0"
+version = "2.2.1"
 description = "topology-definition"
 readme = "README.md"
 license = "MIT"

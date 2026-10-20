@@ -1487,6 +1487,28 @@ class TestVpnRules:
                 + '    search_domains: ["sandbox.local\\n"]\n'
             )
 
+    def test_duplicate_entrypoint_rejected(self, topology_definition_string: str) -> None:
+        """
+        An entrypoint name may be listed only once, even with different routes.
+        """
+        with pytest.raises(YamlModelError, match=r"\[vpn\.entrypoints\] definition: \['server'\]"):
+            TopologyDefinition.load(
+                topology_definition_string
+                + """
+vpn:
+  entrypoints:
+    - name: server
+      routes:
+        - 10.10.0.0/16
+    - name: home
+      routes:
+        - 172.16.0.0/12
+    - name: server
+      routes:
+        - 192.168.0.0/16
+"""
+            )
+
 
 def test_yaml_directive_accepted(topology_definition_string: str) -> None:
     """

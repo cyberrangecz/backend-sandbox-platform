@@ -515,18 +515,21 @@ class TopologyValidation:  # pylint: disable=too-many-public-methods
         """
         Validate VPN settings.
 
-        Each entrypoint name must reference an existing host or router. The
-        structural validation of entrypoints (name/routes) and DNS (servers/
-        search_domains) is handled by the per-attribute validators; this
-        TopologyDefinition-level validator only performs the cross-reference
-        check that requires access to hosts and routers. An entrypoint must not
-        be a host with managed: false.
+        Each entrypoint name must be unique and reference an existing host or
+        router. The structural validation of entrypoints (name/routes) and DNS
+        (servers/search_domains) is handled by the per-attribute validators;
+        this TopologyDefinition-level validator only performs the checks across
+        entrypoints and the cross-reference check that requires access to hosts
+        and routers. An entrypoint must not be a host with managed: false.
         """
         if vpn is None:
             return
         entrypoints = vpn.entrypoints
         if not entrypoints:
             return
+        # sandbox-service keys an entrypoint's NetBird resources by its name, so a
+        # repeated name would make the second entry reuse and overwrite the first's.
+        TopologyValidation.raise_if_not_unique('vpn.entrypoints', [ep.name for ep in entrypoints])
         known_node_names = {h.name for h in obj.hosts} | {r.name for r in obj.routers}
         unmanaged_hosts = {h.name for h in obj.hosts if not h.managed}
         for ep in entrypoints:
