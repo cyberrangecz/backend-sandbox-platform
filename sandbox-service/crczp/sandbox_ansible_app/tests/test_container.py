@@ -5,6 +5,7 @@ import urllib3
 
 from crczp.cloud_commons import CrczpException
 from crczp.sandbox_ansible_app.lib.container import DockerContainer, KubernetesContainer
+from crczp.sandbox_common_lib import git_config
 
 
 def test_docker_outputs_rejoin_lines_split_across_chunks(mocker):
@@ -47,6 +48,108 @@ def test_docker_container_runs_under_the_given_name(mocker):
 
     assert docker_client.containers.run.call_args.kwargs['name'] == 'ansible-allocation-7-0fb3160d'
     assert container.get_container_name() == 'ansible-allocation-7-0fb3160d'
+
+
+def test_docker_container_gets_the_git_environment(mocker, settings):
+    """Test that the Docker container reads Git credentials as git_config sets them up."""
+    docker_client = mocker.MagicMock()
+    mocker.patch.object(DockerContainer, 'CLIENT', return_value=docker_client)
+
+    DockerContainer(
+        'url', 'rev', mocker.MagicMock(), 'name', 'ssh', 'inventory', 'containers', 'credentials'
+    )
+
+    run_kwargs = docker_client.containers.run.call_args.kwargs
+    assert run_kwargs['environment'] == git_config.runner_git_environment(
+        settings.CRCZP_CONFIG, '/app/.git-credentials'
+    )
+    assert '/app/git-ca-bundle.crt' not in [
+        volume['bind'] for volume in run_kwargs['volumes'].values()
+    ]
+
+
+def test_kubernetes_container_gets_the_git_environment(mocker, settings):
+    """Test that the Kubernetes container gets exactly the Git environment."""
+    mocker.patch.object(KubernetesContainer, '_initialize_kube_config')
+    mocker.patch.object(KubernetesContainer, '_run_container')
+    container = KubernetesContainer(
+        'url', 'rev', mocker.MagicMock(), 'name', 'ssh', 'inventory', 'containers', 'credentials'
+    )
+
+    environment = {
+        env.name: env.value
+        for env in container._create_container().env  # pylint: disable=protected-access
+    }
+
+    assert environment == git_config.runner_git_environment(
+        settings.CRCZP_CONFIG, '/app/.git-credentials'
+    )
+    assert all(
+        mount.mount_path != '/app/git-ca-bundle.crt'
+        for mount in container._create_container().volume_mounts  # pylint: disable=protected-access
+    )
+
+
+def test_docker_container_mounts_the_ca_bundle(mocker, settings):
+    """Test that the Docker container mounts the CA bundle and points git at it."""
+    docker_client = mocker.MagicMock()
+    mocker.patch.object(DockerContainer, 'CLIENT', return_value=docker_client)
+
+    DockerContainer(
+        'url',
+        'rev',
+        mocker.MagicMock(),
+        'name',
+        'ssh',
+        'inventory',
+        'containers',
+        'credentials',
+        ca_bundle_path='/tmp/crczp/run/git-ca-bundle.crt',
+    )
+
+    run_kwargs = docker_client.containers.run.call_args.kwargs
+    assert run_kwargs['volumes']['/tmp/crczp/run/git-ca-bundle.crt'] == {
+        'name': 'git-ca-bundle-path',
+        'bind': '/app/git-ca-bundle.crt',
+        'mode': 'ro',
+    }
+    assert run_kwargs['environment'] == git_config.runner_git_environment(
+        settings.CRCZP_CONFIG, '/app/.git-credentials', '/app/git-ca-bundle.crt'
+    )
+
+
+def test_kubernetes_container_mounts_the_ca_bundle(mocker, settings):
+    """Test that the Kubernetes container mounts the CA bundle from the volume, read-only."""
+    mocker.patch.object(KubernetesContainer, '_initialize_kube_config')
+    mocker.patch.object(KubernetesContainer, '_run_container')
+    volumes_path = settings.CRCZP_CONFIG.ansible_runner_settings.volumes_path
+    container = KubernetesContainer(
+        'url',
+        'rev',
+        mocker.MagicMock(),
+        'name',
+        'ssh',
+        'inventory',
+        'containers',
+        'credentials',
+        ca_bundle_path=f'{volumes_path}/run/git-ca-bundle.crt',
+    )
+
+    kuber_container = container._create_container()  # pylint: disable=protected-access
+
+    bundle_mounts = [
+        mount
+        for mount in kuber_container.volume_mounts
+        if mount.mount_path == '/app/git-ca-bundle.crt'
+    ]
+    assert [(mount.sub_path, mount.read_only) for mount in bundle_mounts] == [
+        ('run/git-ca-bundle.crt', True)
+    ]
+    assert {env.name: env.value for env in kuber_container.env} == (
+        git_config.runner_git_environment(
+            settings.CRCZP_CONFIG, '/app/.git-credentials', '/app/git-ca-bundle.crt'
+        )
+    )
 
 
 @pytest.mark.parametrize(

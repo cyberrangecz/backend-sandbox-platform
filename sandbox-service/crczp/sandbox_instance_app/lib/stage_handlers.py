@@ -824,6 +824,7 @@ class AllocationAnsibleStageHandler(AnsibleStageHandler):
         runner.prepare_inventory_file(self.sandbox)
         runner.prepare_containers_directory(self.sandbox)
         runner.prepare_git_credentials(settings.CRCZP_CONFIG)
+        runner.prepare_git_ca_bundle(settings.CRCZP_CONFIG)
 
         container_name = ALLOCATION_JOB_NAME.format(f'{self.stage.id}-{utils.get_simple_uuid()}')
         container_record = Container.objects.create(

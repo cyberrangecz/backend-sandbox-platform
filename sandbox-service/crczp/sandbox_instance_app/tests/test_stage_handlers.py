@@ -501,6 +501,17 @@ class TestAllocationAnsibleStageHandler:
 
         self.generate_role_keypairs.assert_called_once_with(sandbox, handler.allocation_unit.pool)
 
+    def test_execute_prepares_the_git_files_before_the_runner_starts(
+        self, settings, allocation_stage_networking, sandbox
+    ):
+        """The Git credentials and the CA bundle for the runner's git are written first."""
+        stage_handlers.AllocationAnsibleStageHandler(allocation_stage_networking, sandbox).execute()
+
+        names = [name for name, _args, _kwargs in self.runner.method_calls]
+        assert names.index('prepare_git_credentials') < names.index('run_ansible_playbook')
+        assert names.index('prepare_git_ca_bundle') < names.index('run_ansible_playbook')
+        self.runner.prepare_git_ca_bundle.assert_called_once_with(settings.CRCZP_CONFIG)
+
     def test_execute_does_not_generate_role_keypairs_for_the_user_stage(
         self, allocation_stage_user, sandbox
     ):

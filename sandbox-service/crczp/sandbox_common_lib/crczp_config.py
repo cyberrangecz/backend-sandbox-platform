@@ -263,7 +263,7 @@ class NamingStrategy(YamlModel):
 
 # Sandbox flavor key to OpenStack flavor name.
 FlavorMapping = dict[YamlStr, YamlStr]
-# Git server base URL to access token.
+# Git server base URL, or the URL of an organization or group on it, to access token.
 GitProviders = dict[YamlStr, YamlStr]
 
 
@@ -420,6 +420,11 @@ class CrczpConfiguration(YamlModel):
     def _valid_git_rest_server(cls, git_rest_server: str) -> str:
         crczp_config_validation.validate_git_rest_url(cls, git_rest_server)
         return git_rest_server
+
+    @field_validator('git_providers')
+    @classmethod
+    def _valid_git_providers(cls, git_providers: dict[str, str]) -> dict[str, str]:
+        return crczp_config_validation.normalize_git_providers(cls, git_providers)
 
     @classmethod
     def _fix_node(cls, node: MappingNode) -> None:

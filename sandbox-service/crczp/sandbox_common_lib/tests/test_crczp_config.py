@@ -22,6 +22,7 @@ APP_CONFIG_KEY = 'application_configuration:\n'
 OPENSTACK_BLOCK = re.compile(r'^    openstack:\n(?:(?:        .*)?\n)*', re.MULTILINE)
 CONSOLE_TYPE_LINE = '        #console_type: spice-html5\n'
 IDENTITY_FILE_LINE = '        IdentityFile: /tmp/id_rsa\n'
+GIT_PROVIDERS_LINE = '    git_providers: { "http://192.168.55.102:5000/": "" }\n'
 
 
 def _replace_once(text: str, old: str, new: str) -> str:
@@ -160,6 +161,29 @@ class TestServiceConfigLoad:
             TEST_CONFIG, IDENTITY_FILE_LINE, f'        IdentityFile: {identity_file}\n'
         )
         assert _load(text).app_config.proxy_jump_to_man.IdentityFile == expected
+
+    def test_git_providers_keys_are_normalized(self):
+        """git_providers keys load as scheme://host/[path/], one per organization if needed."""
+        text = _replace_once(
+            TEST_CONFIG,
+            GIT_PROVIDERS_LINE,
+            '    git_providers: { "https://GitHub.com": "a", "https://github.com/org-b": "b" }\n',
+        )
+
+        assert _load(text).app_config.git_providers == {
+            'https://github.com/': 'a',
+            'https://github.com/org-b/': 'b',
+        }
+
+    def test_git_providers_key_with_credentials_is_rejected(self):
+        """A key carrying credentials is a positioned ImproperlyConfigured."""
+        text = _replace_once(
+            TEST_CONFIG,
+            GIT_PROVIDERS_LINE,
+            '    git_providers: { "https://git:token@github.com/": "a" }\n',
+        )
+        with pytest.raises(ImproperlyConfigured, match='git_providers server'):
+            _load(text)
 
     def test_empty_identity_file_stays_empty(self):
         """An unset IdentityFile is not turned into the working directory."""
