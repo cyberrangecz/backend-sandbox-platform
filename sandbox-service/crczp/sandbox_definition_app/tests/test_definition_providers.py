@@ -2,12 +2,23 @@
 
 import pytest
 import requests
-from github import GithubException, UnknownObjectException
+from github import (
+    BadCredentialsException,
+    GithubException,
+    RateLimitExceededException,
+    UnknownObjectException,
+)
+from github.GithubException import RateLimitExceededExceedsMaxWait
 from gitlab import GitlabError
+from gitlab.exceptions import GitlabAuthenticationError, GitlabGetError
 
 from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration, TopologyCacheMode
-from crczp.sandbox_common_lib.exceptions import GitError
-from crczp.sandbox_definition_app.lib.definition_providers import GitHubProvider, GitlabProvider
+from crczp.sandbox_common_lib.exceptions import GitError, GitNotFoundError, GitUnavailableError
+from crczp.sandbox_definition_app.lib.definition_providers import (
+    GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS,
+    GitHubProvider,
+    GitlabProvider,
+)
 
 EXPECTED_RESULT_ARRAY = ['t', 'e', 's', 't']
 EXPECTED_RESULT_STR = 'test'
@@ -277,6 +288,190 @@ class TestGitHubProvider:
         provider = make_github_provider(mode)
         assert provider.get_rev_sha('main') == 'main'
         github_repo.get_commit.assert_not_called()
+
+
+def config_with_token(server: str | None) -> CrczpConfiguration:
+    """A configuration with an access token for server, or with none."""
+    return CrczpConfiguration.model_construct(
+        git_providers={server: 'token'} if server else {},
+        topology_cache_mode=TopologyCacheMode.AGGRESSIVE,
+    )
+
+
+class TestGitHubErrorMessages:
+    """GitHub failures reach the user as messages that name their cause."""
+
+    URL = 'https://github.com/crczp/sandbox-service.git'
+
+    @pytest.fixture
+    def github(self, mocker):
+        """The mocked GitHub client the provider builds."""
+        client = mocker.MagicMock()
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definition_providers.Github', return_value=client
+        )
+        return client
+
+    def test_missing_repository_without_token(self, github):
+        github.get_repo.side_effect = UnknownObjectException(404, {'message': 'Not Found'})
+        with pytest.raises(GitNotFoundError) as error:
+            GitHubProvider(self.URL, config_with_token(None))
+        assert str(error.value) == (
+            "Cannot find the GitHub repository 'crczp/sandbox-service' [url: "
+            f'{self.URL}]. It does not exist, or it is private and no access token is '
+            'configured for it.'
+        )
+
+    def test_missing_repository_with_token(self, github):
+        github.get_repo.side_effect = UnknownObjectException(404, {'message': 'Not Found'})
+        with pytest.raises(GitNotFoundError, match='the configured access token cannot read it'):
+            GitHubProvider(self.URL, config_with_token('https://github.com/'))
+
+    def test_repository_name_shows_look_alike_characters(self, github):
+        github.get_repo.side_effect = UnknownObjectException(404, {'message': 'Not Found'})
+        url = 'https://github.com/crczp‑org/sandbox-service.git'
+        with pytest.raises(GitNotFoundError, match=r"'crczp\\u2011org/sandbox-service'"):
+            GitHubProvider(url, config_with_token(None))
+
+    def test_rejected_token(self, github):
+        github.get_repo.side_effect = BadCredentialsException(401, {'message': 'Bad credentials'})
+        with pytest.raises(GitError) as error:
+            GitHubProvider(self.URL, config_with_token('https://github.com/'))
+        assert type(error.value) is GitError
+        assert 'GitHub rejected the configured access token' in str(error.value)
+
+    def test_rate_limit_without_token(self, github):
+        github.get_repo.side_effect = RateLimitExceededException(
+            403,
+            {'message': 'API rate limit exceeded for 192.0.2.1.'},
+            {'X-RateLimit-Reset': '1700000000'},
+        )
+        with pytest.raises(GitUnavailableError) as error:
+            GitHubProvider(self.URL, config_with_token(None))
+        assert error.value.status_code == 503
+        assert str(error.value) == (
+            'GitHub API rate limit exceeded while reading the GitHub repository '
+            f"'crczp/sandbox-service' [url: {self.URL}]; it resets at 22:13 UTC. "
+            'Configure a GitHub access token for it to raise the limit.'
+        )
+
+    def test_rate_limit_longer_than_the_wait(self, github):
+        github.get_repo.side_effect = RateLimitExceededExceedsMaxWait(
+            403, b'{"message": "API rate limit exceeded"}', {'x-ratelimit-reset': 'soon'}, wait=900
+        )
+        with pytest.raises(GitUnavailableError, match='rate limit exceeded') as error:
+            GitHubProvider(self.URL, config_with_token('https://github.com/'))
+        assert 'resets at' not in str(error.value)
+        assert 'Configure' not in str(error.value)
+
+    def test_rate_limit_wait_is_capped(self, mocker):
+        github_class = mocker.patch('crczp.sandbox_definition_app.lib.definition_providers.Github')
+        GitHubProvider(self.URL, config_with_token(None))
+        retry = github_class.call_args.kwargs['retry']
+        assert retry.max_rate_limit_wait == GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS
+
+    def test_other_api_error_carries_github_message(self, github):
+        github.get_repo.side_effect = GithubException(
+            403, {'message': 'Resource protected by organization SAML enforcement.'}
+        )
+        with pytest.raises(GitError) as error:
+            GitHubProvider(self.URL, config_with_token('https://github.com/'))
+        assert str(error.value) == (
+            "GitHub API error 403 while reading the GitHub repository 'crczp/sandbox-service' "
+            f'[url: {self.URL}]: Resource protected by organization SAML enforcement.'
+        )
+
+    def test_unreachable_api(self, github):
+        github.get_repo.side_effect = requests.exceptions.ConnectionError()
+        with pytest.raises(
+            GitUnavailableError, match='Cannot reach the GitHub API.*ConnectionError'
+        ):
+            GitHubProvider(self.URL, config_with_token(None))
+
+    def test_missing_file_carries_github_reason(self, github):
+        github.get_repo.return_value.full_name = 'crczp/sandbox-service'
+        # GitHub's 404 for a missing ref is a plain GithubException in PyGithub.
+        github.get_repo.return_value.get_contents.side_effect = GithubException(
+            404, {'message': 'No commit found for the ref nope'}
+        )
+        provider = GitHubProvider(self.URL, config_with_token(None))
+        with pytest.raises(GitNotFoundError) as error:
+            provider.get_file('topology.yml', 'nope')
+        assert str(error.value) == (
+            "Cannot find 'topology.yml' in crczp/sandbox-service [rev: 'nope']: "
+            'No commit found for the ref nope.'
+        )
+
+
+class TestGitlabErrorMessages:
+    """GitLab failures reach the user as messages that name their cause."""
+
+    URL = 'https://gitlab.com/crczp/sandbox-service.git'
+
+    def make_provider(self, mocker, server: str | None, project_error=None) -> GitlabProvider:
+        """A GitlabProvider whose project lookup fails with project_error, if given."""
+        provider = GitlabProvider(self.URL, config_with_token(server))
+        provider.gl.projects.get = mocker.MagicMock(side_effect=project_error)
+        return provider
+
+    def test_missing_project(self, mocker):
+        provider = self.make_provider(
+            mocker, None, GitlabGetError('404 Project Not Found', response_code=404)
+        )
+        with pytest.raises(GitNotFoundError) as error:
+            provider.get_file('topology.yml', 'master')
+        assert str(error.value) == (
+            "Cannot find the GitLab project 'crczp/sandbox-service': 404 Project Not Found. "
+            'It does not exist, or it is private and no access token is configured for it.'
+        )
+
+    def test_missing_file(self, mocker):
+        provider = self.make_provider(mocker, 'https://gitlab.com/')
+        project = mocker.MagicMock()
+        project.files.get.side_effect = GitlabGetError('404 File Not Found', response_code=404)
+        provider.gl.projects.get = mocker.MagicMock(return_value=project)
+        with pytest.raises(GitNotFoundError) as error:
+            provider.get_file('topology.yml', 'master')
+        assert str(error.value) == (
+            "Cannot find 'topology.yml' in crczp/sandbox-service [rev: 'master']: "
+            '404 File Not Found.'
+        )
+
+    @pytest.mark.parametrize(
+        ('server', 'expected'),
+        [
+            ('https://gitlab.com/', 'GitLab rejected the configured access token'),
+            (None, 'GitLab requires an access token'),
+        ],
+    )
+    def test_authentication(self, mocker, server, expected):
+        provider = self.make_provider(
+            mocker, server, GitlabAuthenticationError('401 Unauthorized', response_code=401)
+        )
+        with pytest.raises(GitError, match=expected) as error:
+            provider.get_refs()
+        assert type(error.value) is GitError
+
+    def test_rate_limit(self, mocker):
+        provider = self.make_provider(
+            mocker, None, GitlabGetError('429 Too Many Requests', response_code=429)
+        )
+        with pytest.raises(GitUnavailableError, match='GitLab API rate limit exceeded'):
+            provider.get_refs()
+
+    def test_other_api_error(self, mocker):
+        provider = self.make_provider(
+            mocker, None, GitlabGetError('500 Internal Server Error', response_code=500)
+        )
+        with pytest.raises(GitError, match='GitLab API error 500 .*500 Internal Server Error'):
+            provider.get_rev_sha('master')
+
+    def test_unreachable_api(self, mocker):
+        provider = self.make_provider(mocker, None, requests.exceptions.ConnectTimeout())
+        with pytest.raises(
+            GitUnavailableError, match='Cannot reach the GitLab API.*ConnectTimeout'
+        ):
+            provider.get_file('topology.yml', 'master')
 
 
 @pytest.mark.integration

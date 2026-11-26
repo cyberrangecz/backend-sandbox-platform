@@ -18,6 +18,8 @@ from crczp.sandbox_common_lib.exceptions import (
     ApiException,
     ConflictError,
     ForbiddenError,
+    GitNotFoundError,
+    GitUnavailableError,
     StackError,
 )
 from crczp.sandbox_common_lib.exceptions import ValidationError as ApiValidationError
@@ -27,6 +29,7 @@ from crczp.sandbox_instance_app.views import (
     PoolCleanupRequestsListCreateView,
     PoolCleanupRequestUnlockedCreateView,
     PoolListCreateView,
+    PoolVariablesView,
     SandboxGetAndLockByPathView,
     SandboxGetAndLockView,
 )
@@ -269,6 +272,31 @@ class TestPoolList:  # pylint: disable=too-few-public-methods
 
         assert [counts[pool.id] for pool in Pool.objects.filter(definition=definition)] == [3, 3, 3]
         assert pool_queries_with_three == pool_queries_with_one
+
+
+class TestPoolVariables:
+    """Only a missing variables.yml answers an empty variable list."""
+
+    @staticmethod
+    def get(pool):
+        request = APIRequestFactory().get(reverse('pool-variables', kwargs={'pool_id': pool.id}))
+        return PoolVariablesView.as_view()(request, pool_id=pool.id)
+
+    def test_missing_file_answers_no_variables(self, mocker, pool):
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_variables',
+            side_effect=GitNotFoundError('missing'),
+        )
+        assert self.get(pool).data == {'variables': []}
+
+    def test_unreadable_repository_raises_the_git_error(self, mocker, pool):
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_variables',
+            side_effect=GitUnavailableError('GitHub API rate limit exceeded'),
+        )
+        response = self.get(pool)
+        assert response.status_code == 503
+        assert response.data == {'detail': 'GitHub API rate limit exceeded'}
 
 
 class TestSandboxAllocationUnit:  # pylint: disable=too-few-public-methods

@@ -7,6 +7,7 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APIClient
 
+from crczp.sandbox_common_lib.exceptions import GitNotFoundError, GitUnavailableError
 from crczp.sandbox_definition_app.models import Definition
 from crczp.sandbox_instance_app.models import Pool
 
@@ -99,3 +100,32 @@ class TestDeleteDefinition:
 
         assert response.status_code == status.HTTP_204_NO_CONTENT
         assert not Definition.objects.filter(pk=definition.pk).exists()
+
+
+class TestDefinitionVariables:
+    """Only a missing variables.yml answers an empty variable list."""
+
+    def get(self, definition):
+        return APIClient().get(
+            reverse('definition-variables', kwargs={'definition_id': definition.id})
+        )
+
+    def test_missing_file_answers_no_variables(self, mocker, definition):
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_variables',
+            side_effect=GitNotFoundError('missing'),
+        )
+        response = self.get(definition)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.data == {'variables': []}
+
+    def test_unreadable_repository_answers_the_git_error(self, mocker, definition):
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_variables',
+            side_effect=GitUnavailableError('GitHub API rate limit exceeded'),
+        )
+        response = self.get(definition)
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert response.data == {'detail': 'GitHub API rate limit exceeded'}
