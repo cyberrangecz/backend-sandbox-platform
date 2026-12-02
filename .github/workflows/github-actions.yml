@@ -399,6 +399,26 @@ jobs:
           fi
           docker buildx imagetools create --tag "ghcr.io/${GITHUB_REPOSITORY}/sandbox-service:${tag}" "$IMAGE"
           echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # The value that deploys this build with "Deploy to stage" in tf-crczp-kubernetes.
+      # A plain vX.Y.Z deploys by its tag; -dev and -staging are pushed again by later
+      # builds at the same version, so they are pinned to this build's digest.
+      - name: Write the run summary
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          digest="${IMAGE#*@}"
+          if [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then value="$TAG"; else value="${TAG}@${digest}"; fi
+          {
+            echo "### Image"
+            echo
+            echo "- Image: \`ghcr.io/${GITHUB_REPOSITORY}/sandbox-service:${TAG}\`"
+            echo "- Digest: \`${digest}\`"
+            echo "- Value to deploy: \`${value}\`"
+            echo
+            echo "Paste the value into [Deploy to stage](https://github.com/cybersecurityhubcz/tf-crczp-kubernetes/actions/workflows/deploy-stage.yml)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   generate_docs:
     permissions:
