@@ -53,7 +53,7 @@ RUN mkdir -p /var/log/supervisor
 # Pinned: unpinned, the installer fetched whatever was latest at build time, so two
 # builds of the same commit could ship different binaries and the SBOM said nothing
 # stable about a release.
-ARG OPENTOFU_VERSION=1.13.0
+ARG OPENTOFU_VERSION=1.13.11
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://get.opentofu.org/install-opentofu.sh -o install-opentofu.sh && \
 chmod +x install-opentofu.sh && \
 ./install-opentofu.sh --install-method standalone --opentofu-version "${OPENTOFU_VERSION}" && \

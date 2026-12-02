@@ -306,9 +306,9 @@ jobs:
   # set; this also covers the Debian base, the apt packages and the OpenTofu and provider
   # binaries. Report-only on every run, master included: high or critical findings that
   # have a fix raise a warning but do not stop `publish`. Some come from upstream binaries
-  # with no fixed release to move to (terraform-provider-openstack 3.4.0 ships go1.24.0),
-  # and in how the image runs them none were found reachable. security-schedule.yml keeps
-  # an issue open while the released image has any.
+  # with no fixed release to move to (OpenTofu 1.13 ships golang.org/x/net v0.57.0 and
+  # grpc v1.83.1). security-schedule.yml keeps an issue open while the released image has
+  # any.
   image-scan:
     needs: build
     runs-on: ubuntu-24.04
