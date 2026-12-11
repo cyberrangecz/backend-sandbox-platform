@@ -1,22 +1,39 @@
 """Git provider implementations for accessing sandbox definition files."""
 
 import base64
+import json
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any, override
 from urllib.parse import ParseResult, urlparse
 
 import gitlab
 import requests
 import structlog
-from github import Auth, Github, GithubException, UnknownObjectException
+from github import (
+    Auth,
+    BadCredentialsException,
+    Github,
+    GithubException,
+    GithubRetry,
+    RateLimitExceededException,
+)
 from github.Branch import Branch
 from github.Tag import Tag
+from gitlab.v4.objects import Project
 
 from crczp.sandbox_common_lib import exceptions, git_config
 from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration, TopologyCacheMode
 
 LOG = structlog.get_logger()
 CRCZP_GIT_PREFIX = 'repos'
+
+# PyGithub otherwise sleeps until the rate limit resets, up to an hour, past the request timeout.
+GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS = 10
+
+GitHubErrors = (GithubException, requests.exceptions.RequestException)
+GitlabErrors = (gitlab.exceptions.GitlabError, requests.exceptions.RequestException)
 
 
 class DefinitionProvider(ABC):
@@ -50,6 +67,12 @@ class DefinitionProvider(ABC):
 
         return urlparse(url)
 
+    def _missing_repository_hint(self) -> str:
+        """Why a repository the server does not show may still exist."""
+        if self.git_access_token:
+            return 'It does not exist, or the configured access token cannot read it.'
+        return 'It does not exist, or it is private and no access token is configured for it.'
+
 
 class GitlabProvider(DefinitionProvider):
     """Definition provider for Gitlab API."""
@@ -70,31 +93,45 @@ class GitlabProvider(DefinitionProvider):
                 self.git_rest_server, ssl_verify=not config.git_skip_ssl_verification
             )
 
+    def _project(self) -> Project:
+        try:
+            return self.gl.projects.get(self.project_path)
+        except GitlabErrors as ex:
+            raise _gitlab_error(
+                ex,
+                f'the GitLab project {ascii(self.project_path)}',
+                has_token=bool(self.git_access_token),
+                not_found_hint=self._missing_repository_hint(),
+            ) from ex
+
+    def _error(self, ex: Exception, what: str) -> exceptions.GitError:
+        return _gitlab_error(ex, what, bool(self.git_access_token))
+
     @override
     def get_file(self, path: str, rev: str) -> str:
         """Get file from repo as a string."""
+        project = self._project()
         try:
-            project = self.gl.projects.get(self.project_path)
             file = project.files.get(file_path=path, ref=rev)
-            return file.decode().decode()  # One decode to get content, one from bytes to str
-        except (requests.exceptions.RequestException, gitlab.exceptions.GitlabError) as ex:
-            raise exceptions.GitError(ex) from ex
+        except GitlabErrors as ex:
+            raise self._error(ex, f"'{path}' in {self.project_path} [rev: '{rev}']") from ex
+        return file.decode().decode()  # One decode to get content, one from bytes to str
 
     def get_branches(self) -> list[Any]:
         """Return a list of branches for this repository."""
+        project = self._project()
         try:
-            project = self.gl.projects.get(self.project_path)
             return project.branches.list()
-        except (requests.exceptions.RequestException, gitlab.exceptions.GitlabError) as ex:
-            raise exceptions.GitError(ex) from ex
+        except GitlabErrors as ex:
+            raise self._error(ex, f'the branches of {self.project_path}') from ex
 
     def get_tags(self) -> list[Any]:
         """Return a list of tags for this repository."""
+        project = self._project()
         try:
-            project = self.gl.projects.get(self.project_path)
             return project.tags.list()
-        except (requests.exceptions.RequestException, gitlab.exceptions.GitlabError) as ex:
-            raise exceptions.GitError(ex) from ex
+        except GitlabErrors as ex:
+            raise self._error(ex, f'the tags of {self.project_path}') from ex
 
     @override
     def get_refs(self) -> list[Any]:
@@ -102,15 +139,14 @@ class GitlabProvider(DefinitionProvider):
 
     @override
     def get_rev_sha(self, rev: str) -> str:
+        for ref in self.get_refs():
+            if ref.name == rev:
+                return ref.commit['id']
+        project = self._project()
         try:
-            for ref in self.get_refs():
-                if ref.name == rev:
-                    return ref.commit['id']
-            project = self.gl.projects.get(self.project_path)
-            commit = project.commits.get(rev)
-            return commit.id
-        except (requests.exceptions.RequestException, gitlab.exceptions.GitlabError) as ex:
-            raise exceptions.GitError('Failed to get sha of the GIT rev.', ex) from ex
+            return project.commits.get(rev).id
+        except GitlabErrors as ex:
+            raise self._error(ex, f"the revision '{rev}' in {self.project_path}") from ex
 
     @staticmethod
     def get_project_path(url_parsed: ParseResult) -> str:
@@ -128,19 +164,27 @@ class GitHubProvider(DefinitionProvider):
     def __init__(self, url: str, config: CrczpConfiguration) -> None:
         super().__init__(url, config)
         self.topology_cache_mode = config.topology_cache_mode
-        if self.git_access_token:
-            github_client = Github(auth=Auth.Token(self.git_access_token))
-        else:
-            github_client = Github()
+        github_client = Github(
+            auth=Auth.Token(self.git_access_token) if self.git_access_token else None,
+            retry=GithubRetry(max_rate_limit_wait=GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS),
+        )
 
         repo_name = self._get_repo_name(url)
         try:
             self.repo = github_client.get_repo(repo_name)
-        except (GithubException, requests.exceptions.RequestException) as exc:
-            raise exceptions.GitError(f'Cannot find the GitHub repository [url: {url}]') from exc
+        except GitHubErrors as exc:
+            raise _github_error(
+                exc,
+                f'the GitHub repository {ascii(repo_name)} [url: {url}]',
+                has_token=bool(self.git_access_token),
+                not_found_hint=self._missing_repository_hint(),
+            ) from exc
 
     def _get_repo_name(self, url: str) -> str:
         return url.removeprefix(self.git_rest_server).removesuffix('.git')
+
+    def _error(self, exc: Exception, what: str) -> exceptions.GitError:
+        return _github_error(exc, what, bool(self.git_access_token))
 
     @override
     def get_file(self, path: str, rev: str) -> str:
@@ -149,17 +193,11 @@ class GitHubProvider(DefinitionProvider):
         """
         try:
             contents = self.repo.get_contents(path, ref=rev)
-        except (
-            UnknownObjectException,
-            GithubException,
-            requests.exceptions.RequestException,
-        ) as exc:
-            raise exceptions.GitError(
-                f"Cannot find '{path}' in {self.repo.name} [rev: '{rev}']"
-            ) from exc
+        except GitHubErrors as exc:
+            raise self._error(exc, f"'{path}' in {self.repo.full_name} [rev: '{rev}']") from exc
         if isinstance(contents, list):
             raise exceptions.GitError(
-                f"Path '{path}' is a directory in {self.repo.name} [rev: '{rev}']"
+                f"Path '{path}' is a directory in {self.repo.full_name} [rev: '{rev}']"
             )
         return base64.b64decode(contents.content).decode()
 
@@ -168,8 +206,8 @@ class GitHubProvider(DefinitionProvider):
         """Return a list of branches and tags for this repository."""
         try:
             return list(self.repo.get_branches()) + list(self.repo.get_tags())
-        except (GithubException, requests.exceptions.RequestException) as exc:
-            raise exceptions.GitError('Failed to get refs from GitHub repository.') from exc
+        except GitHubErrors as exc:
+            raise self._error(exc, f'the branches and tags of {self.repo.full_name}') from exc
 
     @override
     def get_rev_sha(self, rev: str) -> str:
@@ -185,9 +223,85 @@ class GitHubProvider(DefinitionProvider):
             return rev
         try:
             return self.repo.get_commit(rev).sha
-        except (
-            UnknownObjectException,
-            GithubException,
-            requests.exceptions.RequestException,
-        ) as exc:
-            raise exceptions.GitError('Failed to get sha of the GIT rev.', exc) from exc
+        except GitHubErrors as exc:
+            raise self._error(exc, f"the revision '{rev}' in {self.repo.full_name}") from exc
+
+
+def _github_error(
+    exc: Exception, what: str, has_token: bool, not_found_hint: str = ''
+) -> exceptions.GitError:
+    """Turn a GitHub API or network failure into a GitError that says what went wrong."""
+    if not isinstance(exc, GithubException):
+        return exceptions.GitUnavailableError(
+            f'Cannot reach the GitHub API to read {what}: {type(exc).__name__}.'
+        )
+    if isinstance(exc, RateLimitExceededException):
+        message = f'GitHub API rate limit exceeded while reading {what}'
+        reset = _header(exc.headers, 'x-ratelimit-reset')
+        if reset and reset.isdigit():
+            message += f'; it resets at {datetime.fromtimestamp(int(reset), UTC):%H:%M} UTC'
+        if not has_token:
+            message += '. Configure a GitHub access token for it to raise the limit'
+        return exceptions.GitUnavailableError(f'{message}.')
+    if isinstance(exc, BadCredentialsException):
+        return exceptions.GitError(
+            f'GitHub rejected the configured access token while reading {what}: '
+            'it is invalid or expired.'
+        )
+    reason = _github_reason(exc)
+    # PyGithub raises a plain GithubException for some 404s, e.g. a missing ref.
+    if exc.status == 404:
+        detail = f': {reason}' if reason and reason != 'Not Found' else ''
+        return exceptions.GitNotFoundError(f'Cannot find {what}{detail}. {not_found_hint}'.strip())
+    detail = f': {reason}' if reason else ''
+    return exceptions.GitError(f'GitHub API error {exc.status} while reading {what}{detail}')
+
+
+def _github_reason(exc: GithubException) -> str | None:
+    """The message GitHub sent with an error response."""
+    data = exc.data
+    if isinstance(data, bytes):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            data = None
+    if isinstance(data, dict) and isinstance(data.get('message'), str):
+        return data['message']
+    return exc.message
+
+
+def _header(headers: Mapping[str, str] | None, name: str) -> str | None:
+    return next((value for key, value in (headers or {}).items() if key.lower() == name), None)
+
+
+def _gitlab_error(
+    exc: Exception, what: str, has_token: bool, not_found_hint: str = ''
+) -> exceptions.GitError:
+    """Turn a GitLab API or network failure into a GitError that says what went wrong."""
+    if not isinstance(exc, gitlab.exceptions.GitlabError):
+        return exceptions.GitUnavailableError(
+            f'Cannot reach the GitLab API to read {what}: {type(exc).__name__}.'
+        )
+    reason = exc.error_message
+    if isinstance(exc, gitlab.exceptions.GitlabAuthenticationError):
+        if has_token:
+            return exceptions.GitError(
+                f'GitLab rejected the configured access token while reading {what}: '
+                'it is invalid or expired.'
+            )
+        return exceptions.GitError(
+            f'GitLab requires an access token to read {what}, and none is configured for it.'
+        )
+    if exc.response_code == 404:
+        return exceptions.GitNotFoundError(
+            f'Cannot find {what}: {reason}. {not_found_hint}'.strip()
+        )
+    if exc.response_code == 429:
+        return exceptions.GitUnavailableError(
+            f'GitLab API rate limit exceeded while reading {what}.'
+        )
+    if exc.response_code is None:
+        return exceptions.GitError(f'GitLab error while reading {what}: {reason}')
+    return exceptions.GitError(
+        f'GitLab API error {exc.response_code} while reading {what}: {reason}'
+    )

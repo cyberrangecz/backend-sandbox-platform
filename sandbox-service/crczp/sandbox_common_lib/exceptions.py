@@ -64,6 +64,20 @@ class GitError(ApiException):
     status_code = 422
 
 
+class GitNotFoundError(GitError):
+    """
+    Raised when the Git server reports a repository, file or revision as missing.
+    """
+
+
+class GitUnavailableError(GitError):
+    """
+    Raised when the Git server cannot answer now: it rate-limits the requests or is unreachable.
+    """
+
+    status_code = 503
+
+
 class StackError(ApiException):
     """
     Raised when application was not configured properly.

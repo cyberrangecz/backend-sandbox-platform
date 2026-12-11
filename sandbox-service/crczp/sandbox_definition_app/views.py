@@ -248,7 +248,7 @@ class DefinitionVariablesView(APIView):
                 definition.url, definition.rev, settings.CRCZP_CONFIG
             )
             variable_names = [variable.name for variable in variables]
-        except exceptions.GitError:
+        except exceptions.GitNotFoundError:
             pass
         return Response({'variables': variable_names})
 

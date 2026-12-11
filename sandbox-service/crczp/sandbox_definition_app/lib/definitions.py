@@ -139,7 +139,7 @@ def get_definition(
     try:
         definition = provider.get_file(SANDBOX_DEFINITION_FILENAME, rev_sha)
     except exceptions.GitError as ex:
-        raise exceptions.GitError(
+        raise type(ex)(
             f'Failed to get sandbox definition file {SANDBOX_DEFINITION_FILENAME}.\n' + str(ex)
         ) from ex
 
@@ -160,7 +160,7 @@ def get_containers(url: str, rev: str, config: CrczpConfiguration) -> DockerCont
     try:
         provider = get_def_provider(url, config)
         containers = provider.get_file(DOCKER_CONTAINERS_FILENAME, rev)
-    except exceptions.GitError:
+    except exceptions.GitNotFoundError:
         return None
 
     return load_docker_containers(io.StringIO(containers))
@@ -193,7 +193,7 @@ def get_variables(url: str, rev: str, config: CrczpConfiguration) -> list[Variab
         provider = get_def_provider(url, config)
         variables_file = provider.get_file(VARIABLES_FILENAME, rev)
     except exceptions.GitError as ex:
-        raise exceptions.GitError(
+        raise type(ex)(
             f'Unable to retrieve {VARIABLES_FILENAME} file from repository.\n' + str(ex)
         ) from ex
     var_list = yaml.safe_load(variables_file)
@@ -396,7 +396,7 @@ def validate_docker_containers(url: str, rev: str, config: CrczpConfiguration) -
         if container.dockerfile:
             try:
                 get_dockerfile(url, rev, config, container.dockerfile)
-            except exceptions.GitError as ex:
+            except exceptions.GitNotFoundError as ex:
                 raise exceptions.ValidationError(
                     f'Container {container.name} contains invalid Dockerfile path. Error: {ex}'
                 ) from ex

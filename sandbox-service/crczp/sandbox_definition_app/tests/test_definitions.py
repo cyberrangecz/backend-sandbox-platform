@@ -26,8 +26,10 @@ class TestCreateDefinition:
 
     @pytest.fixture(autouse=True)
     def setup(self, mocker):
-        """Set up mocks for DefinitionProvider and topology validation."""
-        mocker.patch('crczp.sandbox_definition_app.lib.definitions.DefinitionProvider')
+        """Set up mocks for the containers file and topology validation."""
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_containers', return_value=None
+        )
         mocker.patch('crczp.terraform_driver.CrczpTerraformClient.validate_topology_definition')
 
     @pytest.fixture
@@ -206,6 +208,17 @@ class TestGetDefinition:
         with pytest.raises(exceptions.GitError):
             definitions.get_definition('url', 'rev', self.CFG)
 
+    def test_get_definition_keeps_the_git_error_type(self, mocker):
+        """A rate limit stays a GitUnavailableError when the message is prefixed."""
+        topology_provider = mocker.MagicMock()
+        topology_provider.get_file.side_effect = exceptions.GitUnavailableError('rate limited')
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_def_provider',
+            return_value=topology_provider,
+        )
+        with pytest.raises(exceptions.GitUnavailableError, match='topology.yml.*\\n.*rate limited'):
+            definitions.get_definition('url', 'rev', self.CFG)
+
     def test_get_definition_uses_cache_when_not_forced(self, mocker):
         """Test that a cached topology is returned without fetching when not forced."""
         provider = mocker.MagicMock()
@@ -242,6 +255,33 @@ class TestGetDefinition:
         assert result == 'fresh-def'
         provider.get_file.assert_called_once()
         assert cache.get(cache_key) == 'fresh-def'
+
+
+class TestGetContainers:
+    """Only a missing containers.yml means a definition has no containers."""
+
+    CFG = CrczpConfiguration.model_construct()
+
+    @pytest.fixture
+    def provider(self, mocker):
+        """The mocked provider get_containers reads from."""
+        provider = mocker.MagicMock()
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_def_provider', return_value=provider
+        )
+        return provider
+
+    def test_missing_file_means_no_containers(self, provider):
+        provider.get_file.side_effect = exceptions.GitNotFoundError('missing')
+        assert definitions.get_containers('url', 'rev', self.CFG) is None
+
+    @pytest.mark.parametrize(
+        'error', [exceptions.GitUnavailableError('rate limited'), exceptions.GitError('rejected')]
+    )
+    def test_other_git_errors_propagate(self, provider, error):
+        provider.get_file.side_effect = error
+        with pytest.raises(type(error)):
+            definitions.get_containers('url', 'rev', self.CFG)
 
 
 class TestGetDefProvider:  # pylint: disable=too-few-public-methods
