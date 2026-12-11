@@ -1,5 +1,7 @@
 """Validation helpers for CrczpConfiguration attributes."""
 
+from urllib.parse import urlsplit
+
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator, validate_ipv4_address
 
@@ -26,6 +28,38 @@ def validate_git_rest_url(obj: object, git_rest_server: str) -> bool:
         raise ValueError(_msg.format(_model_name(obj), git_rest_server, ALLOWED_SCHEMES)) from None
 
     return True
+
+
+def normalize_git_providers(obj: object, git_providers: dict[str, str]) -> dict[str, str]:
+    """
+    Validate the git_providers keys and return them as `scheme://host/[path/]`.
+
+    A key's path names the organization or group its token belongs to. Hosts are
+    lowercased, paths keep their case: git compares them the same way.
+    """
+    normalized: dict[str, str] = {}
+    for provider_url, token in git_providers.items():
+        parts = urlsplit(provider_url)
+        if (
+            parts.scheme not in ALLOWED_SCHEMES
+            or not parts.hostname
+            or '@' in parts.netloc
+            or parts.query
+            or parts.fragment
+        ):
+            _msg = (
+                'Cannot set {}.git_providers server to "{}". Expected a URL such as '
+                'https://github.com/ or https://github.com/<organization>/, without '
+                'credentials, query or fragment. Allowed schemes are: {}.'
+            )
+            raise ValueError(_msg.format(_model_name(obj), provider_url, ALLOWED_SCHEMES))
+        path = parts.path.strip('/')
+        key = f'{parts.scheme}://{parts.netloc.lower()}/' + (f'{path}/' if path else '')
+        if key in normalized:
+            _msg = 'Cannot set {}.git_providers: "{}" is listed more than once.'
+            raise ValueError(_msg.format(_model_name(obj), key))
+        normalized[key] = token
+    return normalized
 
 
 def validate_head_ip(obj: object, head_ip: str) -> bool:

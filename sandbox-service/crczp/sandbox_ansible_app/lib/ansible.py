@@ -19,9 +19,8 @@ from crczp.sandbox_ansible_app.lib.inventory import (
     Inventory,
 )
 from crczp.sandbox_ansible_app.models import AnsibleStage
-from crczp.sandbox_common_lib import exceptions
+from crczp.sandbox_common_lib import exceptions, git_config
 from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration
-from crczp.sandbox_common_lib.git_config import get_git_server
 from crczp.sandbox_common_lib.netbird_client import get_client_management_url
 from crczp.sandbox_definition_app.lib import definitions
 from crczp.sandbox_instance_app.lib import sandboxes, sshconfig
@@ -55,6 +54,7 @@ TEMPLATES_DIR_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), '
 DOCKER_COMPOSE_TEMPLATE = 'docker-compose.j2'
 DOCKERFILE_TEMPLATE = 'Dockerfile.j2'
 GIT_CREDENTIALS_FILENAME = '.git-credentials'
+GIT_CA_BUNDLE_FILENAME = 'git-ca-bundle.crt'
 
 
 def _role_user_public_key_filename(role: str) -> str:
@@ -85,6 +85,7 @@ class AnsibleRunner:  # pylint: disable=too-many-instance-attributes
         self.inventory_path = os.path.join(self.directory_path, ANSIBLE_INVENTORY_FILENAME)
         self.containers_path = os.path.join(self.directory_path, ANSIBLE_DOCKER_CONTAINER_DIR)
         self.git_credentials = os.path.join(self.directory_path, GIT_CREDENTIALS_FILENAME)
+        self.git_ca_bundle = os.path.join(self.directory_path, GIT_CA_BUNDLE_FILENAME)
 
         self.container_mgmt_private_key = self.container_ssh_path(MGMT_PRIVATE_KEY_FILENAME)
         self.container_proxy_private_key = self.container_ssh_path(
@@ -116,6 +117,7 @@ class AnsibleRunner:  # pylint: disable=too-many-instance-attributes
             self.containers_path,
             self.git_credentials,
             cleanup,
+            ca_bundle_path=self.git_ca_bundle if os.path.isfile(self.git_ca_bundle) else None,
         )
 
     def delete_container(self, container_name: str) -> None:
@@ -164,11 +166,12 @@ class AnsibleRunner:  # pylint: disable=too-many-instance-attributes
 
     def prepare_git_credentials(self, config: CrczpConfiguration) -> None:
         """Generate and save Git credentials file for private repository access."""
-        username = config.git_user
-        credentials = ''
-        for host, token in config.git_providers.items():
-            credentials += f'https://{username}:{token}@{get_git_server(host)}\n'
-        return self.save_file(self.git_credentials, credentials)
+        return self.save_file(self.git_credentials, git_config.runner_git_credentials(config))
+
+    def prepare_git_ca_bundle(self, config: CrczpConfiguration) -> None:
+        """Copy the ssl_ca_certificate_verify file for the runner's git, if it is a file."""
+        if os.path.isfile(config.ssl_ca_certificate_verify):
+            shutil.copyfile(config.ssl_ca_certificate_verify, self.git_ca_bundle)
 
 
 class AllocationAnsibleRunner(AnsibleRunner):

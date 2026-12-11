@@ -91,12 +91,16 @@ application_configuration:
     git_user: git
 
     # A dictionary of git providers where we can access private repositories, with the corresponding git access token.
+    # A key may also be the URL of an organization or group, for a token limited to it.
+    # The longest key a repository URL starts with gives its token; paths are case-sensitive.
     git_providers: {
         "https://gitlab.com/": "access-token",
         "https://github.com/": "access-token",
+        #"https://github.com/<organization>/": "fine-grained-access-token",
     }
 
-    # Environment variable for Git SSL verification
+    # Whether to skip TLS certificate verification of Git servers, in GitLab API calls and in the
+    # Ansible runner's git.
     git_skip_ssl_verification: false
 
     # Whether network traffic forwarding (port mirroring) is available on this deployment.
@@ -202,6 +206,7 @@ application_configuration:
 
     # A path to directory of CA certificates or file of CA certificates, i.e. CA bundle.
     # Use in case of self-signed certificates in related services.
+    # The Ansible runner's git trusts a bundle file too, so keep the public CAs in it.
     #ssl_ca_certificate_verify: ""
 
     # Cleanup of the sandboxes trainees allocate for themselves, done by the

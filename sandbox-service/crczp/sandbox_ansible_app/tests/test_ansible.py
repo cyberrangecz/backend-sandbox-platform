@@ -7,6 +7,7 @@ from django.conf import settings
 
 from crczp.sandbox_ansible_app.lib.ansible import AllocationAnsibleRunner
 from crczp.sandbox_common_lib import exceptions
+from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration
 from crczp.sandbox_instance_app.lib import sandboxes
 from crczp.sandbox_instance_app.models import Sandbox, SandboxNetbirdResources, SandboxRoleKeypair
 from crczp.topology_definition.models import Container, ContainerMapping, DockerContainers
@@ -222,3 +223,61 @@ class TestContainerPathContainment:
             path == tmp_path / 'runner' or path.is_relative_to(containers_dir)
             for path in tmp_path.rglob('*')
         )
+
+
+def test_prepare_git_credentials_writes_one_line_per_token(tmp_path):
+    """The runner's credentials file holds every git_providers token under its username."""
+    config = CrczpConfiguration.model_construct(
+        git_user='git',
+        git_providers={'https://github.com/': 'host', 'https://github.com/org-a/': 'org-a'},
+    )
+    runner = AllocationAnsibleRunner(str(tmp_path))
+
+    runner.prepare_git_credentials(config)
+
+    assert (tmp_path / '.git-credentials').read_text(encoding='utf-8') == (
+        'https://git:host@github.com\nhttps://git-1:org-a@github.com\n'
+    )
+
+
+def test_prepare_git_ca_bundle_copies_the_bundle_file(tmp_path):
+    """A bundle file the service trusts is copied for the runner's git."""
+    bundle = tmp_path / 'ca-certificates.crt'
+    bundle.write_text('certificates', encoding='utf-8')
+    runner = AllocationAnsibleRunner(str(tmp_path / 'run'))
+    os.makedirs(runner.directory_path)
+
+    runner.prepare_git_ca_bundle(
+        CrczpConfiguration.model_construct(ssl_ca_certificate_verify=str(bundle))
+    )
+
+    assert (tmp_path / 'run' / 'git-ca-bundle.crt').read_text(encoding='utf-8') == 'certificates'
+
+
+@pytest.mark.parametrize('ca_setting', ['certs', ''])
+def test_prepare_git_ca_bundle_copies_nothing_without_a_bundle_file(tmp_path, ca_setting):
+    """With a CA directory or no setting, the runner's git gets no bundle."""
+    (tmp_path / 'certs').mkdir()
+    runner = AllocationAnsibleRunner(str(tmp_path))
+    setting = str(tmp_path / ca_setting) if ca_setting else ''
+
+    runner.prepare_git_ca_bundle(
+        CrczpConfiguration.model_construct(ssl_ca_certificate_verify=setting)
+    )
+
+    assert not (tmp_path / 'git-ca-bundle.crt').exists()
+
+
+@pytest.mark.parametrize('prepared', [True, False])
+def test_run_ansible_playbook_passes_the_ca_bundle_only_when_prepared(mocker, tmp_path, prepared):
+    """The container mounts the CA bundle only when this run's directory holds one."""
+    runner = AllocationAnsibleRunner(str(tmp_path))
+    if prepared:
+        (tmp_path / 'git-ca-bundle.crt').write_text('certificates', encoding='utf-8')
+    container_manager = mocker.patch.object(runner, 'container_manager')
+
+    runner.run_ansible_playbook('url', 'rev', mocker.MagicMock(), 'name')
+
+    assert container_manager.call_args.kwargs['ca_bundle_path'] == (
+        str(tmp_path / 'git-ca-bundle.crt') if prepared else None
+    )

@@ -25,7 +25,7 @@ class DefinitionProvider(ABC):
     def __init__(self, url: str, config: CrczpConfiguration) -> None:
         super().__init__()
         self.git_rest_server = git_config.get_rest_server(url)
-        self.git_access_token = git_config.get_git_token(self.git_rest_server, config)
+        self.git_access_token = git_config.get_git_token(url, config)
 
     @abstractmethod
     def get_file(self, path: str, rev: str) -> str:

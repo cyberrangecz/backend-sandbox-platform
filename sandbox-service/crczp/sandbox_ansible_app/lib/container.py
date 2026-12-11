@@ -20,7 +20,7 @@ from crczp.sandbox_ansible_app.models import (
     AnsibleStage,
     CleanupAnsibleOutput,
 )
-from crczp.sandbox_common_lib import exceptions
+from crczp.sandbox_common_lib import exceptions, git_config
 
 LOG = structlog.get_logger()
 ANSIBLE_FILE_VOLUME_NAME = 'ansible-files-path'
@@ -48,6 +48,9 @@ class BaseContainer(abc.ABC):  # pylint: disable=too-many-instance-attributes
     GIT_CREDENTIALS_PATH = ContainerVolume(
         name='git-credentials-path', bind='/app/.git-credentials', mode='ro'
     )
+    GIT_CA_BUNDLE_PATH = ContainerVolume(
+        name='git-ca-bundle-path', bind='/app/git-ca-bundle.crt', mode='ro'
+    )
 
     @abc.abstractmethod
     def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -61,6 +64,7 @@ class BaseContainer(abc.ABC):  # pylint: disable=too-many-instance-attributes
         containers_path: str,
         credentials_path: str,
         cleanup: bool = False,
+        ca_bundle_path: str | None = None,
     ) -> None:
         """Initialize the container."""
         self.url = url
@@ -72,9 +76,18 @@ class BaseContainer(abc.ABC):  # pylint: disable=too-many-instance-attributes
         self.inventory_path = inventory_path
         self.containers_path = containers_path
         self.credentials_path = credentials_path
+        self.ca_bundle_path = ca_bundle_path
         self.output_class = CleanupAnsibleOutput if self.cleanup else AllocationAnsibleOutput
         self.stage_info = (
             {'cleanup_stage': self.stage} if self.cleanup else {'allocation_stage': self.stage}
+        )
+
+    def _git_environment(self) -> dict[str, str]:
+        """The runner's git settings, with the mounted CA bundle when there is one."""
+        return git_config.runner_git_environment(
+            settings.CRCZP_CONFIG,
+            self.GIT_CREDENTIALS_PATH.bind,
+            self.GIT_CA_BUNDLE_PATH.bind if self.ca_bundle_path else None,
         )
 
     def _store_line(self, line: str) -> None:
@@ -125,6 +138,7 @@ class DockerContainer(BaseContainer):
         containers_path: str,
         credentials_path: str,
         cleanup: bool = False,
+        ca_bundle_path: str | None = None,
     ) -> None:
         """Initialize the container."""
         super().__init__(
@@ -137,6 +151,7 @@ class DockerContainer(BaseContainer):
             containers_path,
             credentials_path,
             cleanup,
+            ca_bundle_path,
         )
         self.container = self._run_container()
 
@@ -151,6 +166,8 @@ class DockerContainer(BaseContainer):
             self.containers_path: self.ANSIBLE_DOCKER_CONTAINER_PATH.__dict__,
             self.credentials_path: self.GIT_CREDENTIALS_PATH.__dict__,
         }
+        if self.ca_bundle_path:
+            volumes[self.ca_bundle_path] = self.GIT_CA_BUNDLE_PATH.__dict__
         command = [
             '-u',
             self.url,
@@ -170,6 +187,7 @@ class DockerContainer(BaseContainer):
             command=command,
             volumes=volumes,
             network=self.DOCKER_NETWORK,
+            environment=self._git_environment(),
         )
 
     @override
@@ -236,6 +254,7 @@ class KubernetesContainer(BaseContainer):
         containers_path: str,
         credentials_path: str,
         cleanup: bool = False,
+        ca_bundle_path: str | None = None,
     ) -> None:
         """Initialize the container."""
         super().__init__(
@@ -248,6 +267,7 @@ class KubernetesContainer(BaseContainer):
             containers_path,
             credentials_path,
             cleanup,
+            ca_bundle_path,
         )
         self._initialize_kube_config()
         self.container = self._run_container()
@@ -281,14 +301,9 @@ class KubernetesContainer(BaseContainer):
         )
         kuber_container.args += ['-c'] if self.cleanup else []
 
-        # Add environment variable for Git SSL verification
         kuber_container.env = [
-            client.V1EnvVar(
-                name='GIT_SSL_NO_VERIFY',
-                value='true'
-                if getattr(settings.CRCZP_CONFIG, 'git_skip_ssl_verification', False)
-                else 'false',
-            )
+            client.V1EnvVar(name=name, value=value)
+            for name, value in self._git_environment().items()
         ]
 
         kuber_container.volume_mounts = [
@@ -321,6 +336,17 @@ class KubernetesContainer(BaseContainer):
                 ],
             ),
         ]
+        if self.ca_bundle_path:
+            kuber_container.volume_mounts.append(
+                client.V1VolumeMount(
+                    name=ANSIBLE_FILE_VOLUME_NAME,
+                    mount_path=self.GIT_CA_BUNDLE_PATH.bind,
+                    sub_path=self.ca_bundle_path[
+                        len(settings.CRCZP_CONFIG.ansible_runner_settings.volumes_path) + 1 :
+                    ],
+                    read_only=True,
+                )
+            )
 
         return kuber_container
 

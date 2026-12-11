@@ -189,6 +189,18 @@ class TestGitHubProvider:
         """Return a GitHubProvider in the default (AGGRESSIVE) topology cache mode."""
         return make_github_provider()
 
+    def test_uses_the_token_of_the_repository_organization(self, mocker):
+        """The client authenticates with the token of the organization the repository is in."""
+        github = mocker.patch('crczp.sandbox_definition_app.lib.definition_providers.Github')
+        config = CrczpConfiguration.model_construct(
+            git_providers={'https://github.com/': 'host', 'https://github.com/crczp/': 'org'}
+        )
+
+        GitHubProvider(self.URL, config)
+
+        assert github.call_args.kwargs['auth'].token == 'org'
+        github.return_value.get_repo.assert_called_once_with('crczp/sandbox-service')
+
     def test_get_refs_returns_branches_and_tags(self, github_provider, github_repo):
         """Test that get_refs returns the combined list of branches and tags."""
         branches = ['branch1', 'branch2']

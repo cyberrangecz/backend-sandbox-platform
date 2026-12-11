@@ -86,3 +86,46 @@ class TestValidateNetbirdTeardownBudgetSeconds:
             crczp_config_validation.validate_netbird_teardown_budget_seconds(
                 object(), budget_seconds
             )
+
+
+class TestNormalizeGitProviders:
+    """Tests for the git_providers key check."""
+
+    @pytest.mark.parametrize(
+        ('provider_url', 'expected_key'),
+        [
+            ('https://github.com/', 'https://github.com/'),
+            ('https://github.com', 'https://github.com/'),
+            ('https://GitHub.com/Org-A', 'https://github.com/Org-A/'),
+            ('https://gitlab.com/group/sub/', 'https://gitlab.com/group/sub/'),
+            ('http://192.168.55.102:5000/', 'http://192.168.55.102:5000/'),
+            ('http://gitea:3000/', 'http://gitea:3000/'),
+        ],
+    )
+    def test_key_is_normalized(self, provider_url, expected_key):
+        normalized = crczp_config_validation.normalize_git_providers(
+            object(), {provider_url: 'token'}
+        )
+
+        assert normalized == {expected_key: 'token'}
+
+    @pytest.mark.parametrize(
+        'provider_url',
+        [
+            'github.com',
+            'ssh://git@github.com/',
+            'https://',
+            'https://git:token@github.com/',
+            'https://github.com/?org=a',
+            'https://github.com/#org',
+        ],
+    )
+    def test_rejects_keys_that_are_not_plain_urls(self, provider_url):
+        with pytest.raises(ValueError, match='git_providers server'):
+            crczp_config_validation.normalize_git_providers(object(), {provider_url: 'token'})
+
+    def test_rejects_a_key_listed_twice(self):
+        with pytest.raises(ValueError, match='listed more than once'):
+            crczp_config_validation.normalize_git_providers(
+                object(), {'https://github.com': 'a', 'https://GITHUB.com/': 'b'}
+            )
