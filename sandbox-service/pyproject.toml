@@ -68,7 +68,7 @@ dev = [
     # dict | list, which the views do not handle yet. Bump only together with those views.
     "djangorestframework-stubs==3.17.0",
     "types-requests>=2.33.0.20261030",
-    "types-paramiko>=5.0.0.20260724",
+    "types-paramiko>=5.1.0.20261125",
 ]
 
 test = [
