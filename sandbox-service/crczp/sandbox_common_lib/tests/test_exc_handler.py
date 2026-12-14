@@ -12,6 +12,8 @@ from crczp.sandbox_common_lib.exc_handler import custom_exception_handler
     ('exception', 'expected_status'),
     [
         (exceptions.GitError('Cannot find the repository'), status.HTTP_422_UNPROCESSABLE_ENTITY),
+        (exceptions.GitNotFoundError('Cannot find the file'), status.HTTP_422_UNPROCESSABLE_ENTITY),
+        (exceptions.GitUnavailableError('Rate limited'), status.HTTP_503_SERVICE_UNAVAILABLE),
         (exceptions.ValidationError('Invalid definition'), status.HTTP_400_BAD_REQUEST),
         (exceptions.NetworkError('Call failed'), status.HTTP_400_BAD_REQUEST),
         (exceptions.StackError('Stack failed'), status.HTTP_400_BAD_REQUEST),

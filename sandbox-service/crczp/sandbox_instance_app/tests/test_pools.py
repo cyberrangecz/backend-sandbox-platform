@@ -9,6 +9,7 @@ from django.contrib.auth.models import AnonymousUser
 from django.db import connection
 from django.http import Http404
 from django.test.utils import CaptureQueriesContext
+from github import UnknownObjectException
 from rest_framework.exceptions import ValidationError
 from rest_framework.reverse import reverse
 from rest_framework.test import APIRequestFactory
@@ -18,6 +19,9 @@ from crczp.sandbox_common_lib.exceptions import (
     ApiException,
     ConflictError,
     ForbiddenError,
+    GitError,
+    GitNotFoundError,
+    GitUnavailableError,
     StackError,
 )
 from crczp.sandbox_common_lib.exceptions import ValidationError as ApiValidationError
@@ -27,6 +31,7 @@ from crczp.sandbox_instance_app.views import (
     PoolCleanupRequestsListCreateView,
     PoolCleanupRequestUnlockedCreateView,
     PoolListCreateView,
+    PoolVariablesView,
     SandboxGetAndLockByPathView,
     SandboxGetAndLockView,
 )
@@ -269,6 +274,81 @@ class TestPoolList:  # pylint: disable=too-few-public-methods
 
         assert [counts[pool.id] for pool in Pool.objects.filter(definition=definition)] == [3, 3, 3]
         assert pool_queries_with_three == pool_queries_with_one
+
+
+class TestPoolVariables:
+    """Only a missing variables.yml answers an empty variable list."""
+
+    @staticmethod
+    def get(pool):
+        request = APIRequestFactory().get(reverse('pool-variables', kwargs={'pool_id': pool.id}))
+        return PoolVariablesView.as_view()(request, pool_id=pool.id)
+
+    def test_missing_file_answers_no_variables(self, mocker, pool):
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_variables',
+            side_effect=GitNotFoundError('missing'),
+        )
+        assert self.get(pool).data == {'variables': []}
+
+    def test_unreadable_repository_raises_the_git_error(self, mocker, pool):
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_variables',
+            side_effect=GitUnavailableError('GitHub API rate limit exceeded'),
+        )
+        response = self.get(pool)
+        assert response.status_code == 503
+        assert response.data == {'detail': 'GitHub API rate limit exceeded'}
+
+    def test_missing_repository_raises_the_git_error(self, mocker, pool):
+        """GitHub answers 404 also to a token that cannot read the repository."""
+        pool.definition.url = 'https://github.com/crczp/sandbox-service.git'
+        pool.definition.save()
+        github = mocker.patch('crczp.sandbox_definition_app.lib.definition_providers.Github')
+        github.return_value.get_repo.side_effect = UnknownObjectException(404, {})
+        response = self.get(pool)
+        assert response.status_code == 422
+        assert 'Cannot find the GitHub repository' in response.data['detail']
+
+
+class TestHardwareUsageOfSandbox:
+    """A pool's hardware usage is cached for good, but an unavailable Git server only briefly."""
+
+    @pytest.fixture
+    def cache(self, mocker):
+        """An empty cache that records what is stored in it."""
+        mocker.patch('crczp.sandbox_instance_app.lib.pools.utils.get_terraform_client')
+        cache = mocker.patch('crczp.sandbox_instance_app.lib.pools.cache')
+        cache.get.side_effect = lambda key, default=None: default
+        return cache
+
+    @staticmethod
+    def fail_definition(mocker, error):
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_definition', side_effect=error
+        )
+
+    def test_unavailable_git_is_cached_briefly(self, mocker, cache, pool):
+        self.fail_definition(mocker, GitUnavailableError('rate limited'))
+
+        assert pools.get_hardware_usage_of_sandbox(pool) is None
+        cache.set.assert_any_call(
+            pools.get_cache_key(pool), None, pools.GIT_UNAVAILABLE_CACHE_TIMEOUT
+        )
+
+    def test_other_failures_are_cached_for_good(self, mocker, cache, pool):
+        self.fail_definition(mocker, GitError('the token was rejected'))
+
+        assert pools.get_hardware_usage_of_sandbox(pool) is None
+        cache.set.assert_any_call(pools.get_cache_key(pool), None, pools.POOL_CACHE_TIMEOUT)
+
+    def test_cached_usage_is_not_stored_again(self, cache, pool):
+        """Storing it again would keep a briefly cached failure for good."""
+        key = pools.get_cache_key(pool)
+        cache.get.side_effect = lambda name, default=None: None if name == key else default
+
+        assert pools.get_hardware_usage_of_sandbox(pool) is None
+        assert key not in [stored.args[0] for stored in cache.set.call_args_list]
 
 
 class TestSandboxAllocationUnit:  # pylint: disable=too-few-public-methods

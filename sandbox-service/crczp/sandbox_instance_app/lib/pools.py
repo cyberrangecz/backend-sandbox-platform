@@ -35,6 +35,8 @@ from crczp.sandbox_instance_app.models import (
 
 LOG = structlog.get_logger()
 POOL_CACHE_TIMEOUT = None
+# An unavailable Git server is asked again after this, not on every load of the pool list.
+GIT_UNAVAILABLE_CACHE_TIMEOUT = 300
 PROJECT_LIMITS_CACHE_IDENTIFIER = 'project-limits'
 POOL_CACHE_PREFIX = 'hardware-usage-pool-{}'
 
@@ -330,12 +332,15 @@ def _get_hardware_usage(url: str, rev: str) -> HardwareUsage | None:
     :param url: URL of git repository from which topology definition is downloaded
     :param rev: Revision of git repository
     :return: Hardware usage or None if error occurs.
+    :raise: GitUnavailableError if the Git server rate-limits the requests or cannot be reached
     """
     try:
         top_def = definitions.get_definition(url, rev, settings.CRCZP_CONFIG)
         client = utils.get_terraform_client()
         client.validate_topology_definition(top_def)
         top_instance = client.get_topology_instance(top_def)
+    except exceptions.GitUnavailableError:
+        raise
     except (
         exceptions.GitError,
         exceptions.ImproperlyConfigured,
@@ -360,7 +365,12 @@ def get_hardware_usage_of_sandbox(pool: Pool) -> HardwareUsage | None:
 
     hardware_usage = cache.get(get_cache_key(pool), sentinel)
     if hardware_usage is sentinel:
-        hardware_usage = _get_hardware_usage(definition.url, definition.rev)
+        try:
+            hardware_usage = _get_hardware_usage(definition.url, definition.rev)
+            timeout = POOL_CACHE_TIMEOUT
+        except exceptions.GitUnavailableError:
+            hardware_usage, timeout = None, GIT_UNAVAILABLE_CACHE_TIMEOUT
+        cache.set(get_cache_key(pool), hardware_usage, timeout)
 
     limits = cache.get(PROJECT_LIMITS_CACHE_IDENTIFIER, sentinel)
     if limits is sentinel:
@@ -372,7 +382,6 @@ def get_hardware_usage_of_sandbox(pool: Pool) -> HardwareUsage | None:
         hardware_usage_pool *= pool.size
         hardware_usage_pool /= limits
 
-    cache.set(get_cache_key(pool), hardware_usage, POOL_CACHE_TIMEOUT)
     cache.set(PROJECT_LIMITS_CACHE_IDENTIFIER, limits, POOL_CACHE_TIMEOUT)
 
     return hardware_usage_pool
