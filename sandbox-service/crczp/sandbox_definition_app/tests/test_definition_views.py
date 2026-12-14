@@ -4,6 +4,7 @@ import pytest
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
+from github import UnknownObjectException
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -129,3 +130,14 @@ class TestDefinitionVariables:
 
         assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
         assert response.data == {'detail': 'GitHub API rate limit exceeded'}
+
+    def test_missing_repository_answers_the_git_error(self, mocker, definition):
+        """GitHub answers 404 also to a token that cannot read the repository."""
+        definition.url = 'https://github.com/crczp/sandbox-service.git'
+        definition.save()
+        github = mocker.patch('crczp.sandbox_definition_app.lib.definition_providers.Github')
+        github.return_value.get_repo.side_effect = UnknownObjectException(404, {})
+        response = self.get(definition)
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert 'Cannot find the GitHub repository' in response.data['detail']

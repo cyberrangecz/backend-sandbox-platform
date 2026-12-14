@@ -70,12 +70,6 @@ class DefinitionProvider(ABC):
 
         return urlparse(url)
 
-    def _missing_repository_hint(self) -> str:
-        """Why a repository the server does not show may still exist."""
-        if self.git_access_token:
-            return 'It does not exist, or the configured access token cannot read it.'
-        return 'It does not exist, or it is private and no access token is configured for it.'
-
 
 class GitlabProvider(DefinitionProvider):
     """Definition provider for Gitlab API.
@@ -103,7 +97,7 @@ class GitlabProvider(DefinitionProvider):
                 ex,
                 f'the GitLab project {ascii(self.project_path)}',
                 has_token=bool(self.git_access_token),
-                not_found_hint=self._missing_repository_hint(),
+                repository=True,
             ) from ex
 
     def _error(self, ex: Exception, what: str) -> exceptions.GitError:
@@ -179,7 +173,7 @@ class GitHubProvider(DefinitionProvider):
                 exc,
                 f'the GitHub repository {ascii(repo_name)} [url: {url}]',
                 has_token=bool(self.git_access_token),
-                not_found_hint=self._missing_repository_hint(),
+                repository=True,
             ) from exc
 
     def _get_repo_name(self, url: str) -> str:
@@ -229,8 +223,19 @@ class GitHubProvider(DefinitionProvider):
             raise self._error(exc, f"the revision '{rev}' in {self.repo.full_name}") from exc
 
 
+def _missing_repository(what: str, detail: str, has_token: bool) -> exceptions.GitError:
+    """The error for a repository the Git server answers 404 for."""
+    # Not a GitNotFoundError, which callers take for a missing optional file: the server also
+    # answers 404 when the access token cannot read the repository.
+    if has_token:
+        hint = 'the configured access token cannot read it'
+    else:
+        hint = 'it is private and no access token is configured for it'
+    return exceptions.GitError(f'Cannot find {what}{detail}. It does not exist, or {hint}.')
+
+
 def _github_error(
-    exc: Exception, what: str, has_token: bool, not_found_hint: str = ''
+    exc: Exception, what: str, has_token: bool, repository: bool = False
 ) -> exceptions.GitError:
     """Turn a GitHub API or network failure into a GitError that says what went wrong."""
     if not isinstance(exc, GithubException):
@@ -254,7 +259,9 @@ def _github_error(
     # PyGithub raises a plain GithubException for some 404s, e.g. a missing ref.
     if exc.status == 404:
         detail = f': {reason}' if reason and reason != 'Not Found' else ''
-        return exceptions.GitNotFoundError(f'Cannot find {what}{detail}. {not_found_hint}'.strip())
+        if repository:
+            return _missing_repository(what, detail, has_token)
+        return exceptions.GitNotFoundError(f'Cannot find {what}{detail}.')
     detail = f': {reason}' if reason else ''
     return exceptions.GitError(f'GitHub API error {exc.status} while reading {what}{detail}')
 
@@ -277,7 +284,7 @@ def _header(headers: Mapping[str, str] | None, name: str) -> str | None:
 
 
 def _gitlab_error(
-    exc: Exception, what: str, has_token: bool, not_found_hint: str = ''
+    exc: Exception, what: str, has_token: bool, repository: bool = False
 ) -> exceptions.GitError:
     """Turn a GitLab API or network failure into a GitError that says what went wrong."""
     if not isinstance(exc, gitlab.exceptions.GitlabError):
@@ -295,9 +302,9 @@ def _gitlab_error(
             f'GitLab requires an access token to read {what}, and none is configured for it.'
         )
     if exc.response_code == 404:
-        return exceptions.GitNotFoundError(
-            f'Cannot find {what}: {reason}. {not_found_hint}'.strip()
-        )
+        if repository:
+            return _missing_repository(what, f': {reason}', has_token)
+        return exceptions.GitNotFoundError(f'Cannot find {what}: {reason}.')
     if exc.response_code == 429:
         return exceptions.GitUnavailableError(
             f'GitLab API rate limit exceeded while reading {what}.'

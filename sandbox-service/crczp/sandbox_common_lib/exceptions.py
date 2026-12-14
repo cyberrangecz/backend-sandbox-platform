@@ -66,7 +66,7 @@ class GitError(ApiException):
 
 class GitNotFoundError(GitError):
     """
-    Raised when the Git server reports a repository, file or revision as missing.
+    Raised when the Git server reports a file or revision as missing in a repository it shows.
     """
 
 

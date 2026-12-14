@@ -9,6 +9,7 @@ from django.contrib.auth.models import AnonymousUser
 from django.db import connection
 from django.http import Http404
 from django.test.utils import CaptureQueriesContext
+from github import UnknownObjectException
 from rest_framework.exceptions import ValidationError
 from rest_framework.reverse import reverse
 from rest_framework.test import APIRequestFactory
@@ -297,6 +298,16 @@ class TestPoolVariables:
         response = self.get(pool)
         assert response.status_code == 503
         assert response.data == {'detail': 'GitHub API rate limit exceeded'}
+
+    def test_missing_repository_raises_the_git_error(self, mocker, pool):
+        """GitHub answers 404 also to a token that cannot read the repository."""
+        pool.definition.url = 'https://github.com/crczp/sandbox-service.git'
+        pool.definition.save()
+        github = mocker.patch('crczp.sandbox_definition_app.lib.definition_providers.Github')
+        github.return_value.get_repo.side_effect = UnknownObjectException(404, {})
+        response = self.get(pool)
+        assert response.status_code == 422
+        assert 'Cannot find the GitHub repository' in response.data['detail']
 
 
 class TestSandboxAllocationUnit:  # pylint: disable=too-few-public-methods

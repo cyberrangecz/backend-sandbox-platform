@@ -317,8 +317,9 @@ class TestGitHubErrorMessages:
 
     def test_missing_repository_without_token(self, github):
         github.get_repo.side_effect = UnknownObjectException(404, {'message': 'Not Found'})
-        with pytest.raises(GitNotFoundError) as error:
+        with pytest.raises(GitError) as error:
             GitHubProvider(self.URL, config_with_token(None))
+        assert type(error.value) is GitError
         assert str(error.value) == (
             "Cannot find the GitHub repository 'crczp/sandbox-service' [url: "
             f'{self.URL}]. It does not exist, or it is private and no access token is '
@@ -326,14 +327,16 @@ class TestGitHubErrorMessages:
         )
 
     def test_missing_repository_with_token(self, github):
+        """A token that cannot read the repository gets a 404 too, so it is no missing file."""
         github.get_repo.side_effect = UnknownObjectException(404, {'message': 'Not Found'})
-        with pytest.raises(GitNotFoundError, match='the configured access token cannot read it'):
+        with pytest.raises(GitError, match='the configured access token cannot read it') as error:
             GitHubProvider(self.URL, config_with_token('https://github.com/'))
+        assert type(error.value) is GitError
 
     def test_repository_name_shows_look_alike_characters(self, github):
         github.get_repo.side_effect = UnknownObjectException(404, {'message': 'Not Found'})
         url = 'https://github.com/crczp‑org/sandbox-service.git'
-        with pytest.raises(GitNotFoundError, match=r"'crczp\\u2011org/sandbox-service'"):
+        with pytest.raises(GitError, match=r"'crczp\\u2011org/sandbox-service'"):
             GitHubProvider(url, config_with_token(None))
 
     def test_rejected_token(self, github):
@@ -421,8 +424,9 @@ class TestGitlabErrorMessages:
         provider = self.make_provider(
             mocker, None, GitlabGetError('404 Project Not Found', response_code=404)
         )
-        with pytest.raises(GitNotFoundError) as error:
+        with pytest.raises(GitError) as error:
             provider.get_file('topology.yml', 'master')
+        assert type(error.value) is GitError
         assert str(error.value) == (
             "Cannot find the GitLab project 'crczp/sandbox-service': 404 Project Not Found. "
             'It does not exist, or it is private and no access token is configured for it.'
