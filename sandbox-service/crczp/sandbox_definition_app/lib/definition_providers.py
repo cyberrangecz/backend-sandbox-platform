@@ -30,7 +30,10 @@ LOG = structlog.get_logger()
 CRCZP_GIT_PREFIX = 'repos'
 
 # PyGithub otherwise sleeps until the rate limit resets, up to an hour, past the request timeout.
+# urllib3 still waits out a Retry-After answer (secondary limits) in full: rare at our request rate.
 GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS = 10
+# python-gitlab waits for an answer forever by default; this is PyGithub's default timeout.
+GITLAB_TIMEOUT_SECONDS = 15
 
 GitHubErrors = (GithubException, requests.exceptions.RequestException)
 GitlabErrors = (gitlab.exceptions.GitlabError, requests.exceptions.RequestException)
@@ -75,27 +78,26 @@ class DefinitionProvider(ABC):
 
 
 class GitlabProvider(DefinitionProvider):
-    """Definition provider for Gitlab API."""
+    """Definition provider for Gitlab API.
+
+    Its requests fail on a rate limit at once: python-gitlab would otherwise sleep out each
+    429 answer and retry the request up to ten times.
+    """
 
     def __init__(self, url: str, config: CrczpConfiguration):
         super().__init__(url, config)
         url_parsed = self.validate_https(url)
         self.project_path = self.get_project_path(url_parsed)
-
-        if self.git_access_token:
-            self.gl = gitlab.Gitlab(
-                self.git_rest_server,
-                private_token=self.git_access_token,
-                ssl_verify=not config.git_skip_ssl_verification,
-            )
-        else:
-            self.gl = gitlab.Gitlab(
-                self.git_rest_server, ssl_verify=not config.git_skip_ssl_verification
-            )
+        self.gl = gitlab.Gitlab(
+            self.git_rest_server,
+            private_token=self.git_access_token or None,
+            ssl_verify=not config.git_skip_ssl_verification,
+            timeout=GITLAB_TIMEOUT_SECONDS,
+        )
 
     def _project(self) -> Project:
         try:
-            return self.gl.projects.get(self.project_path)
+            return self.gl.projects.get(self.project_path, obey_rate_limit=False)
         except GitlabErrors as ex:
             raise _gitlab_error(
                 ex,
@@ -112,7 +114,7 @@ class GitlabProvider(DefinitionProvider):
         """Get file from repo as a string."""
         project = self._project()
         try:
-            file = project.files.get(file_path=path, ref=rev)
+            file = project.files.get(file_path=path, ref=rev, obey_rate_limit=False)
         except GitlabErrors as ex:
             raise self._error(ex, f"'{path}' in {self.project_path} [rev: '{rev}']") from ex
         return file.decode().decode()  # One decode to get content, one from bytes to str
@@ -121,7 +123,7 @@ class GitlabProvider(DefinitionProvider):
         """Return a list of branches for this repository."""
         project = self._project()
         try:
-            return project.branches.list()
+            return project.branches.list(obey_rate_limit=False)
         except GitlabErrors as ex:
             raise self._error(ex, f'the branches of {self.project_path}') from ex
 
@@ -129,7 +131,7 @@ class GitlabProvider(DefinitionProvider):
         """Return a list of tags for this repository."""
         project = self._project()
         try:
-            return project.tags.list()
+            return project.tags.list(obey_rate_limit=False)
         except GitlabErrors as ex:
             raise self._error(ex, f'the tags of {self.project_path}') from ex
 
@@ -144,7 +146,7 @@ class GitlabProvider(DefinitionProvider):
                 return ref.commit['id']
         project = self._project()
         try:
-            return project.commits.get(rev).id
+            return project.commits.get(rev, obey_rate_limit=False).id
         except GitlabErrors as ex:
             raise self._error(ex, f"the revision '{rev}' in {self.project_path}") from ex
 

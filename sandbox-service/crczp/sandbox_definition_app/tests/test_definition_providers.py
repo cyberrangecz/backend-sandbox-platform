@@ -1,5 +1,7 @@
 """Tests for definition provider implementations."""
 
+import io
+
 import pytest
 import requests
 from github import (
@@ -16,6 +18,7 @@ from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration, TopologyCa
 from crczp.sandbox_common_lib.exceptions import GitError, GitNotFoundError, GitUnavailableError
 from crczp.sandbox_definition_app.lib.definition_providers import (
     GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS,
+    GITLAB_TIMEOUT_SECONDS,
     GitHubProvider,
     GitlabProvider,
 )
@@ -458,6 +461,20 @@ class TestGitlabErrorMessages:
         )
         with pytest.raises(GitUnavailableError, match='GitLab API rate limit exceeded'):
             provider.get_refs()
+
+    def test_rate_limit_fails_without_waiting(self, mocker):
+        sleep = mocker.patch('gitlab.utils.time.sleep')
+        response = requests.Response()
+        response.status_code = 429
+        response.headers['Retry-After'] = '60'
+        response.raw = io.BytesIO(b'{"message": "429 Too Many Requests"}')
+        request = mocker.patch.object(requests.Session, 'request', return_value=response)
+        provider = GitlabProvider(self.URL, config_with_token(None))
+
+        with pytest.raises(GitUnavailableError, match='GitLab API rate limit exceeded'):
+            provider.get_file('topology.yml', 'master')
+        sleep.assert_not_called()
+        assert request.call_args.kwargs['timeout'] == GITLAB_TIMEOUT_SECONDS
 
     def test_other_api_error(self, mocker):
         provider = self.make_provider(
