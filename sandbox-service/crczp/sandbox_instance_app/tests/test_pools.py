@@ -19,6 +19,7 @@ from crczp.sandbox_common_lib.exceptions import (
     ApiException,
     ConflictError,
     ForbiddenError,
+    GitError,
     GitNotFoundError,
     GitUnavailableError,
     StackError,
@@ -308,6 +309,46 @@ class TestPoolVariables:
         response = self.get(pool)
         assert response.status_code == 422
         assert 'Cannot find the GitHub repository' in response.data['detail']
+
+
+class TestHardwareUsageOfSandbox:
+    """A pool's hardware usage is cached for good, but an unavailable Git server only briefly."""
+
+    @pytest.fixture
+    def cache(self, mocker):
+        """An empty cache that records what is stored in it."""
+        mocker.patch('crczp.sandbox_instance_app.lib.pools.utils.get_terraform_client')
+        cache = mocker.patch('crczp.sandbox_instance_app.lib.pools.cache')
+        cache.get.side_effect = lambda key, default=None: default
+        return cache
+
+    @staticmethod
+    def fail_definition(mocker, error):
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_definition', side_effect=error
+        )
+
+    def test_unavailable_git_is_cached_briefly(self, mocker, cache, pool):
+        self.fail_definition(mocker, GitUnavailableError('rate limited'))
+
+        assert pools.get_hardware_usage_of_sandbox(pool) is None
+        cache.set.assert_any_call(
+            pools.get_cache_key(pool), None, pools.GIT_UNAVAILABLE_CACHE_TIMEOUT
+        )
+
+    def test_other_failures_are_cached_for_good(self, mocker, cache, pool):
+        self.fail_definition(mocker, GitError('the token was rejected'))
+
+        assert pools.get_hardware_usage_of_sandbox(pool) is None
+        cache.set.assert_any_call(pools.get_cache_key(pool), None, pools.POOL_CACHE_TIMEOUT)
+
+    def test_cached_usage_is_not_stored_again(self, cache, pool):
+        """Storing it again would keep a briefly cached failure for good."""
+        key = pools.get_cache_key(pool)
+        cache.get.side_effect = lambda name, default=None: None if name == key else default
+
+        assert pools.get_hardware_usage_of_sandbox(pool) is None
+        assert key not in [stored.args[0] for stored in cache.set.call_args_list]
 
 
 class TestSandboxAllocationUnit:  # pylint: disable=too-few-public-methods
