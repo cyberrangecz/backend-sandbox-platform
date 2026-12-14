@@ -45,6 +45,7 @@ COMMON_RESPONSE_PATTERNS = {
 REPOSITORY_RESPONSE_PATTERNS = {
     **COMMON_RESPONSE_PATTERNS,
     422: utils.ERROR_RESPONSES[422],
+    503: utils.ERROR_RESPONSES[503],
 }
 
 
@@ -230,7 +231,7 @@ class LocalSandboxVariablesView(generics.CreateAPIView[Any]):
 
 @extend_schema(
     methods=['GET'],
-    responses={200: OpenApiResponse(description='Variables List'), **COMMON_RESPONSE_PATTERNS},
+    responses={200: OpenApiResponse(description='Variables List'), **REPOSITORY_RESPONSE_PATTERNS},
 )
 class DefinitionVariablesView(APIView):
     """View to retrieve APG variable names from a definition."""

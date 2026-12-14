@@ -150,6 +150,21 @@ def test_no_repair_or_maintenance_endpoint_is_documented(document):
     assert [path for path in document['paths'] if any(part in path for part in removed)] == []
 
 
+@pytest.mark.parametrize(
+    ('path', 'method'),
+    [
+        ('/definitions/{definition_id}/refs', 'get'),
+        ('/definitions/{definition_id}/variables', 'get'),
+        ('/pools', 'post'),
+        ('/pools/{pool_id}/variables', 'get'),
+    ],
+)
+def test_operations_reading_git_document_its_errors(document, path, method):
+    responses = document['paths'][f'{API_PREFIX}{path}'][method]['responses']
+
+    assert {'422', '503'} <= responses.keys()
+
+
 def test_definition_exposes_pool_count_and_delete_answers_conflict(document, components):
     operations = document['paths'][f'{API_PREFIX}/definitions/{{definition_id}}']
 

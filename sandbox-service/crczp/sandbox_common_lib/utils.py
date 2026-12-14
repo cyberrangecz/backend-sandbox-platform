@@ -187,6 +187,10 @@ ERROR_RESPONSES = {
     status.HTTP_500_INTERNAL_SERVER_ERROR: OpenApiResponse(
         ErrorSerializer(), description='Server encountered an unexpected error.'
     ),
+    status.HTTP_503_SERVICE_UNAVAILABLE: OpenApiResponse(
+        ErrorSerializer(),
+        description='The Git server rate-limits the requests or cannot be reached.',
+    ),
 }
 
 

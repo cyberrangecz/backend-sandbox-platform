@@ -78,7 +78,8 @@ COMMON_RESPONSE_PATTERNS = {
 }
 
 POOL_RESPONSES = {**COMMON_RESPONSE_PATTERNS, 400: OpenApiResponse(description='Bad Request')}
-POOL_REPOSITORY_RESPONSES = {**POOL_RESPONSES, 422: utils.ERROR_RESPONSES[422]}
+GIT_ERROR_RESPONSES = {422: utils.ERROR_RESPONSES[422], 503: utils.ERROR_RESPONSES[503]}
+POOL_REPOSITORY_RESPONSES = {**POOL_RESPONSES, **GIT_ERROR_RESPONSES}
 SANDBOX_RESPONSES = {**COMMON_RESPONSE_PATTERNS}
 SANDBOX_REQUEST_SORTABLE_FIELDS = ('id', 'allocation_unit_id', 'created')
 
@@ -1368,7 +1369,13 @@ class SandboxConsolesView(APIView):
         return Response(consoles) if is_ready else Response(status=status.HTTP_202_ACCEPTED)
 
 
-@extend_schema(responses={200: OpenApiResponse(description='Variables List'), **SANDBOX_RESPONSES})
+@extend_schema(
+    responses={
+        200: OpenApiResponse(description='Variables List'),
+        **SANDBOX_RESPONSES,
+        **GIT_ERROR_RESPONSES,
+    }
+)
 class PoolVariablesView(APIView):
     """API view to retrieve APG variable names from a pool's sandbox definition."""
 
