@@ -487,6 +487,14 @@ class TestGitlabErrorMessages:
         with pytest.raises(GitError, match='GitLab API error 500 .*500 Internal Server Error'):
             provider.get_rev_sha('master')
 
+    def test_rejected_certificate_is_a_configuration_error(self, mocker):
+        provider = self.make_provider(
+            mocker, None, requests.exceptions.SSLError('certificate verify failed')
+        )
+        with pytest.raises(GitError, match='git_skip_ssl_verification') as error:
+            provider.get_file('topology.yml', 'master')
+        assert type(error.value) is GitError
+
     def test_unreachable_api(self, mocker):
         provider = self.make_provider(mocker, None, requests.exceptions.ConnectTimeout())
         with pytest.raises(

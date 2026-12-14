@@ -287,6 +287,13 @@ def _gitlab_error(
     exc: Exception, what: str, has_token: bool, repository: bool = False
 ) -> exceptions.GitError:
     """Turn a GitLab API or network failure into a GitError that says what went wrong."""
+    # Before the network errors it belongs to: retrying will not fix the server's certificate.
+    if isinstance(exc, requests.exceptions.SSLError):
+        return exceptions.GitError(
+            f'The TLS connection to the GitLab server failed while reading {what}. If its '
+            'certificate is self-signed or from a private CA, add the CA to '
+            'ssl_ca_certificate_verify, or set git_skip_ssl_verification.'
+        )
     if not isinstance(exc, gitlab.exceptions.GitlabError):
         return exceptions.GitUnavailableError(
             f'Cannot reach the GitLab API to read {what}: {type(exc).__name__}.'
