@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -20,6 +21,7 @@ from github import (
     RateLimitExceededException,
 )
 from github.Branch import Branch
+from github.Repository import Repository
 from github.Tag import Tag
 from gitlab.v4.objects import Project
 
@@ -28,6 +30,7 @@ from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration, TopologyCa
 
 LOG = structlog.get_logger()
 CRCZP_GIT_PREFIX = 'repos'
+FULL_COMMIT_ID = re.compile(r'[0-9a-fA-F]{40}')
 
 # PyGithub otherwise sleeps until the rate limit resets, up to an hour, past the request timeout.
 # urllib3 still waits out a Retry-After answer (secondary limits) in full: rare at our request rate.
@@ -135,6 +138,13 @@ class GitlabProvider(DefinitionProvider):
 
     @override
     def get_rev_sha(self, rev: str) -> str:
+        """
+        Resolve a branch, a tag or a commit id to a full commit id.
+
+        A full commit id is returned as given, without a request to GitLab.
+        """
+        if FULL_COMMIT_ID.fullmatch(rev):
+            return rev.lower()
         for ref in self.get_refs():
             if ref.name == rev:
                 return ref.commit['id']
@@ -155,26 +165,37 @@ class GitlabProvider(DefinitionProvider):
 class GitHubProvider(DefinitionProvider):
     """
     Sandbox definition provider compatible with GitHub.
+
+    The repository is looked up on the first call that needs it, so a provider whose answers all
+    come from a cache makes no GitHub API request. A rate limit that would take longer than a few
+    seconds to lift fails the request at once instead of holding the worker.
     """
 
     def __init__(self, url: str, config: CrczpConfiguration) -> None:
         super().__init__(url, config)
+        self.url = url
         self.topology_cache_mode = config.topology_cache_mode
-        github_client = Github(
+        self._github_client = Github(
             auth=Auth.Token(self.git_access_token) if self.git_access_token else None,
             retry=GithubRetry(max_rate_limit_wait=GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS),
         )
+        self._repo: Repository | None = None
 
-        repo_name = self._get_repo_name(url)
-        try:
-            self.repo = github_client.get_repo(repo_name)
-        except GitHubErrors as exc:
-            raise _github_error(
-                exc,
-                f'the GitHub repository {ascii(repo_name)} [url: {url}]',
-                has_token=bool(self.git_access_token),
-                repository=True,
-            ) from exc
+    @property
+    def repo(self) -> Repository:
+        """The GitHub repository, looked up once on first access."""
+        if self._repo is None:
+            repo_name = self._get_repo_name(self.url)
+            try:
+                self._repo = self._github_client.get_repo(repo_name)
+            except GitHubErrors as exc:
+                raise _github_error(
+                    exc,
+                    f'the GitHub repository {ascii(repo_name)} [url: {self.url}]',
+                    has_token=bool(self.git_access_token),
+                    repository=True,
+                ) from exc
+        return self._repo
 
     def _get_repo_name(self, url: str) -> str:
         return url.removeprefix(self.git_rest_server).removesuffix('.git')
@@ -187,10 +208,11 @@ class GitHubProvider(DefinitionProvider):
         """
         Get the plain text content of the file.
         """
+        repo = self.repo
         try:
-            contents = self.repo.get_contents(path, ref=rev)
+            contents = repo.get_contents(path, ref=rev)
         except GitHubErrors as exc:
-            raise self._error(exc, f"'{path}' in {self.repo.full_name} [rev: '{rev}']") from exc
+            raise self._error(exc, f"'{path}' in {repo.full_name} [rev: '{rev}']") from exc
         if isinstance(contents, list):
             raise exceptions.GitError(
                 f"Path '{path}' is a directory in {self.repo.full_name} [rev: '{rev}']"
@@ -210,11 +232,14 @@ class GitHubProvider(DefinitionProvider):
         """
         Resolve a rev to the value used in the topology cache key.
 
-        In FRESH mode, resolve the branch/tag/rev to its commit SHA via GitHub, so a
-        moved branch yields a new cache key and pushes are picked up. In AGGRESSIVE and
-        FRESH_IMPORT modes, return the rev unchanged (branch name) for a cache key that
-        is stable per branch.
+        A full commit id is returned as given, without a request to GitHub. In FRESH mode,
+        resolve any other branch/tag/rev to its commit SHA via GitHub, so a moved branch
+        yields a new cache key and pushes are picked up. In AGGRESSIVE and FRESH_IMPORT
+        modes, return the rev unchanged (branch name) for a cache key that is stable per
+        branch.
         """
+        if FULL_COMMIT_ID.fullmatch(rev):
+            return rev.lower()
         if self.topology_cache_mode is not TopologyCacheMode.FRESH:
             return rev
         try:

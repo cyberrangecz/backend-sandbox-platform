@@ -170,6 +170,12 @@ class TestGitlabProvider:
         with pytest.raises(GitError):
             gitlab_provider.get_rev_sha('rev')
 
+    def test_get_rev_sha_full_commit_id_makes_no_request(self, gitlab_provider):
+        """Test that a full commit id is returned lowercased without asking GitLab."""
+        full_sha = 'A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4E5F6A1B2'
+        assert gitlab_provider.get_rev_sha(full_sha) == full_sha.lower()
+        gitlab_provider.gl.projects.get.assert_not_called()
+
 
 class TestGitHubProvider:
     """Tests for the GitHubProvider implementation."""
@@ -210,7 +216,7 @@ class TestGitHubProvider:
             git_providers={'https://github.com/': 'host', 'https://github.com/crczp/': 'org'}
         )
 
-        GitHubProvider(self.URL, config)
+        _ = GitHubProvider(self.URL, config).repo
 
         assert github.call_args.kwargs['auth'].token == 'org'
         github.return_value.get_repo.assert_called_once_with('crczp/sandbox-service')
@@ -250,11 +256,11 @@ class TestGitHubProvider:
         github_repo.get_commit.assert_called_once_with('main')
 
     def test_get_rev_sha_fresh_idempotent_for_full_sha(self, make_github_provider, github_repo):
-        """Test that FRESH mode returns an already-resolved SHA unchanged."""
+        """Test that FRESH mode returns an already-resolved SHA unchanged without asking GitHub."""
         provider = make_github_provider(TopologyCacheMode.FRESH)
         full_sha = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'
-        github_repo.get_commit.return_value.sha = full_sha
         assert provider.get_rev_sha(full_sha) == full_sha
+        github_repo.get_commit.assert_not_called()
 
     def test_get_rev_sha_fresh_raises_git_error_when_ref_not_found(
         self, make_github_provider, github_repo
@@ -318,7 +324,7 @@ class TestGitHubErrorMessages:
     def test_missing_repository_without_token(self, github):
         github.get_repo.side_effect = UnknownObjectException(404, {'message': 'Not Found'})
         with pytest.raises(GitError) as error:
-            GitHubProvider(self.URL, config_with_token(None))
+            _ = GitHubProvider(self.URL, config_with_token(None)).repo
         assert type(error.value) is GitError
         assert str(error.value) == (
             "Cannot find the GitHub repository 'crczp/sandbox-service' [url: "
@@ -330,19 +336,19 @@ class TestGitHubErrorMessages:
         """A token that cannot read the repository gets a 404 too, so it is no missing file."""
         github.get_repo.side_effect = UnknownObjectException(404, {'message': 'Not Found'})
         with pytest.raises(GitError, match='the configured access token cannot read it') as error:
-            GitHubProvider(self.URL, config_with_token('https://github.com/'))
+            _ = GitHubProvider(self.URL, config_with_token('https://github.com/')).repo
         assert type(error.value) is GitError
 
     def test_repository_name_shows_look_alike_characters(self, github):
         github.get_repo.side_effect = UnknownObjectException(404, {'message': 'Not Found'})
         url = 'https://github.com/crczp‑org/sandbox-service.git'
         with pytest.raises(GitError, match=r"'crczp\\u2011org/sandbox-service'"):
-            GitHubProvider(url, config_with_token(None))
+            _ = GitHubProvider(url, config_with_token(None)).repo
 
     def test_rejected_token(self, github):
         github.get_repo.side_effect = BadCredentialsException(401, {'message': 'Bad credentials'})
         with pytest.raises(GitError) as error:
-            GitHubProvider(self.URL, config_with_token('https://github.com/'))
+            _ = GitHubProvider(self.URL, config_with_token('https://github.com/')).repo
         assert type(error.value) is GitError
         assert 'GitHub rejected the configured access token' in str(error.value)
 
@@ -353,7 +359,7 @@ class TestGitHubErrorMessages:
             {'X-RateLimit-Reset': '1700000000'},
         )
         with pytest.raises(GitUnavailableError) as error:
-            GitHubProvider(self.URL, config_with_token(None))
+            _ = GitHubProvider(self.URL, config_with_token(None)).repo
         assert error.value.status_code == 503
         assert str(error.value) == (
             'GitHub API rate limit exceeded while reading the GitHub repository '
@@ -366,7 +372,7 @@ class TestGitHubErrorMessages:
             403, b'{"message": "API rate limit exceeded"}', {'x-ratelimit-reset': 'soon'}, wait=900
         )
         with pytest.raises(GitUnavailableError, match='rate limit exceeded') as error:
-            GitHubProvider(self.URL, config_with_token('https://github.com/'))
+            _ = GitHubProvider(self.URL, config_with_token('https://github.com/')).repo
         assert 'resets at' not in str(error.value)
         assert 'Configure' not in str(error.value)
 
@@ -381,7 +387,7 @@ class TestGitHubErrorMessages:
             403, {'message': 'Resource protected by organization SAML enforcement.'}
         )
         with pytest.raises(GitError) as error:
-            GitHubProvider(self.URL, config_with_token('https://github.com/'))
+            _ = GitHubProvider(self.URL, config_with_token('https://github.com/')).repo
         assert str(error.value) == (
             "GitHub API error 403 while reading the GitHub repository 'crczp/sandbox-service' "
             f'[url: {self.URL}]: Resource protected by organization SAML enforcement.'
@@ -392,7 +398,7 @@ class TestGitHubErrorMessages:
         with pytest.raises(
             GitUnavailableError, match='Cannot reach the GitHub API.*ConnectionError'
         ):
-            GitHubProvider(self.URL, config_with_token(None))
+            _ = GitHubProvider(self.URL, config_with_token(None)).repo
 
     def test_missing_file_carries_github_reason(self, github):
         github.get_repo.return_value.full_name = 'crczp/sandbox-service'
