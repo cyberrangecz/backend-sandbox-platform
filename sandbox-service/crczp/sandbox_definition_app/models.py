@@ -42,5 +42,12 @@ class Definition(models.Model):
 
     @classmethod
     def with_pool_count(cls) -> 'models.QuerySet[Definition]':
-        """Definitions annotated with `pool_count`, the number of pools using each."""
-        return cls.objects.annotate(pool_count=models.Count('pool'))
+        """Definitions annotated with the pools using each.
+
+        `pool_count` counts every pool, hidden ones included; `hidden_pool_count` counts
+        only the hidden pools.
+        """
+        return cls.objects.annotate(
+            pool_count=models.Count('pool'),
+            hidden_pool_count=models.Count('pool', filter=models.Q(pool__hidden=True)),
+        )

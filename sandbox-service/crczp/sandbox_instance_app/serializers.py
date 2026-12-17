@@ -57,6 +57,7 @@ class PoolSerializer(serializers.ModelSerializer[models.Pool]):
             'rev_sha',
             'comment',
             'visible',
+            'hidden',
             'created_by',
             'hardware_usage',
             'definition',
@@ -80,6 +81,7 @@ class PoolSerializer(serializers.ModelSerializer[models.Pool]):
         instance.max_size = validated_data.get('max_size', instance.max_size)
         instance.comment = validated_data.get('comment', instance.comment)
         instance.visible = validated_data.get('visible', instance.visible)
+        instance.hidden = validated_data.get('hidden', instance.hidden)
         instance.send_emails = validated_data.get('send_emails', instance.send_emails)
         instance.save()
         return instance

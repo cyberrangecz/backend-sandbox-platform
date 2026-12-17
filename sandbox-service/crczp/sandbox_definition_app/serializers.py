@@ -23,13 +23,20 @@ class DefinitionSerializer(serializers.ModelSerializer['models.Definition']):
 
     created_by = serializers.SerializerMethodField()
     pool_count = serializers.SerializerMethodField()
+    hidden_pool_count = serializers.SerializerMethodField()
 
     class Meta:  # pylint: disable=too-few-public-methods
         """Meta options for DefinitionSerializer."""
 
         model = models.Definition
-        fields = ('id', 'name', 'url', 'rev', 'created_by', 'pool_count')
-        read_only_fields: tuple[str, ...] = ('id', 'name', 'created_by', 'pool_count')
+        fields = ('id', 'name', 'url', 'rev', 'created_by', 'pool_count', 'hidden_pool_count')
+        read_only_fields: tuple[str, ...] = (
+            'id',
+            'name',
+            'created_by',
+            'pool_count',
+            'hidden_pool_count',
+        )
         validators = [
             UniqueTogetherValidator(queryset=models.Definition.objects.all(), fields=['url', 'rev'])
         ]
@@ -49,6 +56,16 @@ class DefinitionSerializer(serializers.ModelSerializer['models.Definition']):
         """
         annotated: int | None = getattr(obj, 'pool_count', None)
         return obj.pool_set.count() if annotated is None else annotated
+
+    @extend_schema_field(field=serializers.IntegerField())
+    @staticmethod
+    def get_hidden_pool_count(obj: models.Definition) -> int:
+        """Return the number of hidden pools using the definition.
+
+        Reads the `hidden_pool_count` queryset annotation when present, else counts the pools.
+        """
+        annotated: int | None = getattr(obj, 'hidden_pool_count', None)
+        return obj.pool_set.filter(hidden=True).count() if annotated is None else annotated
 
 
 class DefinitionSerializerCreate(DefinitionSerializer):

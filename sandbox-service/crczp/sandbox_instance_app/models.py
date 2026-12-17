@@ -121,6 +121,10 @@ class Pool(models.Model):
             'Visibility to other instructors. If False, pool is only visible to owner and admins.'
         ),
     )
+    hidden = models.BooleanField(
+        default=False,
+        help_text='If True, the pool is left out of the pool list unless explicitly requested.',
+    )
 
     class Meta:  # pylint: disable=too-few-public-methods
         """Meta options for Pool model."""

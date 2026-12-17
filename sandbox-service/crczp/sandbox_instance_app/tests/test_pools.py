@@ -27,9 +27,11 @@ from crczp.sandbox_common_lib.exceptions import (
 from crczp.sandbox_common_lib.exceptions import ValidationError as ApiValidationError
 from crczp.sandbox_instance_app.lib import pools, sshconfig
 from crczp.sandbox_instance_app.models import Pool, Sandbox, SandboxAllocationUnit, SandboxLock
+from crczp.sandbox_instance_app.serializers import PoolSerializer
 from crczp.sandbox_instance_app.views import (
     PoolCleanupRequestsListCreateView,
     PoolCleanupRequestUnlockedCreateView,
+    PoolDetailDeleteUpdateView,
     PoolListCreateView,
     PoolVariablesView,
     SandboxGetAndLockByPathView,
@@ -88,6 +90,61 @@ class TestCreatePool:
         assert stored.public_management_key == ssh_call.args[1] != ''
         assert stored.management_certificate == certificate_call.args[1] != ''
         assert stored.private_management_key
+
+    def test_create_pool_stores_hidden_flag(
+        self, mocker, definition, created_by, get_terraform_client
+    ):
+        """A pool created with hidden true is stored and serialized as hidden."""
+        pool = pools.create_pool(
+            {'definition_id': DEFINITION_ID, 'max_size': self.MAX_SIZE, 'hidden': True},
+            created_by=created_by,
+        )
+
+        mocker.patch(
+            'crczp.sandbox_instance_app.lib.pools.get_hardware_usage_of_sandbox',
+            return_value=None,
+        )
+        assert Pool.objects.get(pk=pool.pk).hidden is True
+        assert PoolSerializer(pool).data['hidden'] is True
+
+    def test_create_pool_is_not_hidden_by_default(
+        self, definition, created_by, get_terraform_client
+    ):
+        pool = pools.create_pool(
+            {'definition_id': DEFINITION_ID, 'max_size': self.MAX_SIZE}, created_by=created_by
+        )
+
+        assert pool.hidden is False
+
+    @pytest.mark.parametrize(
+        ('body_extra', 'expected_hidden'), [({'hidden': True}, True), ({}, False)]
+    )
+    def test_post_pools_endpoint_stores_hidden_flag(
+        self, mocker, definition, get_terraform_client, body_extra, expected_hidden
+    ):
+        """POST /pools answers 201 and stores the hidden flag, false when it is left out."""
+        mocker.patch(
+            'crczp.sandbox_instance_app.lib.pools.get_hardware_usage_of_sandbox',
+            return_value=None,
+        )
+        request = self.arf.post(
+            reverse('pool-list'),
+            {'definition_id': DEFINITION_ID, 'max_size': 1, **body_extra},
+            format='json',
+        )
+
+        response = PoolListCreateView.as_view()(request)
+
+        assert response.status_code == 201
+        assert response.data['hidden'] is expected_hidden
+        assert Pool.objects.get(pk=response.data['id']).hidden is expected_hidden
+
+    def test_update_changes_hidden_flag(self, pool):
+        serializer = PoolSerializer(pool, data={'hidden': True}, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        assert Pool.objects.get(pk=pool.pk).hidden is True
 
     def test_create_pool_invalid_definition(self, created_by):
         """Test that pool creation raises Http404 for an invalid definition ID."""
@@ -238,8 +295,50 @@ class TestCreatePool:
         assert len(response.data['results']) == 2
 
 
-class TestPoolList:  # pylint: disable=too-few-public-methods
+class TestPoolList:
     """The pool list carries each pool's definition with its pool count."""
+
+    @staticmethod
+    def list_pool_ids(mocker, query: str = '') -> set[int]:
+        mocker.patch(
+            'crczp.sandbox_instance_app.lib.pools.get_hardware_usage_of_sandbox',
+            return_value=None,
+        )
+        request = APIRequestFactory().get(reverse('pool-list') + query)
+        return {item['id'] for item in PoolListCreateView.as_view()(request).data['results']}
+
+    @pytest.fixture
+    def hidden_pool(self, pool):
+        pool.hidden = True
+        pool.save()
+        return pool
+
+    def test_pool_created_without_hidden_flag_is_listed(self, mocker, pool):
+        assert pool.hidden is False
+        assert pool.id in self.list_pool_ids(mocker)
+
+    def test_pool_with_visible_false_stays_listed(self, mocker, pool):
+        pool.visible = False
+        pool.save()
+        assert pool.id in self.list_pool_ids(mocker)
+
+    def test_hidden_pool_is_left_out_by_default(self, mocker, hidden_pool):
+        assert hidden_pool.id not in self.list_pool_ids(mocker)
+
+    def test_hidden_pool_is_listed_when_requested(self, mocker, hidden_pool):
+        assert hidden_pool.id in self.list_pool_ids(mocker, '?include_hidden=true')
+
+    def test_hidden_pool_is_left_out_when_inclusion_is_false(self, mocker, hidden_pool):
+        assert hidden_pool.id not in self.list_pool_ids(mocker, '?include_hidden=false')
+
+    def test_hidden_pool_detail_stays_reachable(self, mocker, hidden_pool):
+        mocker.patch(
+            'crczp.sandbox_instance_app.lib.pools.get_hardware_usage_of_sandbox',
+            return_value=None,
+        )
+        request = APIRequestFactory().get(reverse('pool-detail', args=[hidden_pool.id]))
+        response = PoolDetailDeleteUpdateView.as_view()(request, pool_id=hidden_pool.id)
+        assert response.data['id'] == hidden_pool.id
 
     def test_definition_pool_counts_take_no_query_per_pool(self, mocker, definition, created_by):
         mocker.patch(
@@ -247,7 +346,7 @@ class TestPoolList:  # pylint: disable=too-few-public-methods
             return_value=None,
         )
 
-        def make_pool() -> None:
+        def make_pool(hidden: bool = False) -> None:
             # A non-zero size keeps the serializer from recounting the pool's units.
             Pool.objects.create(
                 definition=definition,
@@ -256,23 +355,32 @@ class TestPoolList:  # pylint: disable=too-few-public-methods
                 private_management_key='-----RSA PRIVATE KEY-----',
                 public_management_key='ssh-rsa',
                 created_by=created_by,
+                hidden=hidden,
             )
 
-        def list_pools() -> tuple[dict[int, int], int]:
-            request = APIRequestFactory().get(reverse('pool-list'))
+        def list_pools() -> tuple[dict[int, tuple[int, int]], int]:
+            request = APIRequestFactory().get(reverse('pool-list'), {'include_hidden': 'true'})
             with CaptureQueriesContext(connection) as captured:
                 results = PoolListCreateView.as_view()(request).data['results']
-            counts = {item['id']: item['definition']['pool_count'] for item in results}
+            counts = {
+                item['id']: (
+                    item['definition']['pool_count'],
+                    item['definition']['hidden_pool_count'],
+                )
+                for item in results
+            }
             return counts, sum(f'"{Pool._meta.db_table}"' in q['sql'] for q in captured)
 
         make_pool()
         list_pools()  # The first listing stores the sizes of the pools the test database loads.
         _, pool_queries_with_one = list_pools()
         make_pool()
-        make_pool()
+        make_pool(hidden=True)
         counts, pool_queries_with_three = list_pools()
 
-        assert [counts[pool.id] for pool in Pool.objects.filter(definition=definition)] == [3, 3, 3]
+        assert [counts[pool.id] for pool in Pool.objects.filter(definition=definition)] == [
+            (3, 1)
+        ] * 3
         assert pool_queries_with_three == pool_queries_with_one
 
 
