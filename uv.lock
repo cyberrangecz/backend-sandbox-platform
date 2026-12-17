@@ -772,7 +772,7 @@ test = [
 
 [[package]]
 name = "crczp-sandbox-service"
-version = "4.7.1"
+version = "4.7.2"
 source = { editable = "sandbox-service" }
 dependencies = [
     { name = "crczp-automated-problem-generation-lib" },
@@ -842,7 +842,7 @@ requires-dist = [
     { name = "crczp-terraform-client", editable = "libs/terraform-client" },
     { name = "crczp-topology-definition", editable = "libs/topology-definition" },
     { name = "cryptography", specifier = ">=50.0.2" },
-    { name = "django", specifier = ">=5.2,<6" },
+    { name = "django", specifier = ">=5.2.20,<6" },
     { name = "django-cors-headers", specifier = ">=4.9.0" },
     { name = "django-rq", specifier = ">=4.2.0" },
     { name = "djangorestframework", specifier = ">=3.18.3" },

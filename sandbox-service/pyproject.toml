@@ -1,6 +1,6 @@
 [project]
 name = "crczp-sandbox-service"
-version = "4.7.1"
+version = "4.7.2"
 description = "simplifies manipulation of OpenStack cloud platform for CyberRangeCZ Platform purposes"
 readme = "README.md"
 license = "MIT"
@@ -15,7 +15,7 @@ dependencies = [
     "drf-oidc-auth>=4.0.0",
     "crczp-automated-problem-generation-lib",
     # Kept on the 5.2 LTS line; 6.x is its own migration.
-    "django>=5.2,<6",
+    "django>=5.2.20,<6",
     "djangorestframework>=3.18.3",
     "structlog>=26.1.0",
     "pyyaml>=6.0.4",
