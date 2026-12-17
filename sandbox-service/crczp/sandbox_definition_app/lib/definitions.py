@@ -22,6 +22,7 @@ from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration, GitType, T
 from crczp.sandbox_definition_app import serializers
 from crczp.sandbox_definition_app.lib.definition_providers import (
     DefinitionProvider,
+    GenericGitProvider,
     GitHubProvider,
     GitlabProvider,
 )
@@ -49,7 +50,7 @@ def create_definition(url: str, created_by: User | None, rev: str = 'master') ->
     :return: New definition instance
     """
     force_refresh = (
-        git_config.get_git_type(url) == GitType.GITHUB
+        git_config.get_git_type(url, settings.CRCZP_CONFIG) == GitType.GITHUB
         and settings.CRCZP_CONFIG.topology_cache_mode is TopologyCacheMode.FRESH_IMPORT
     )
     top_def = get_definition(url, rev, settings.CRCZP_CONFIG, force_refresh=force_refresh)
@@ -273,14 +274,16 @@ def _read_cached[T](
 
 def get_def_provider(url: str, config: CrczpConfiguration) -> DefinitionProvider:
     """Return correct provider according to the repository url."""
-    git_type = git_config.get_git_type(url)
+    git_type = git_config.get_git_type(url, config)
     if git_type == GitType.GITLAB:
         return GitlabProvider(url, config)
     if git_type == GitType.GITHUB:
         return GitHubProvider(url, config)
+    if git_type == GitType.GENERIC:
+        return GenericGitProvider(url, config)
     raise exceptions.ImproperlyConfigured(
         f'Cannot determine provider type: {git_config.get_rest_server(url)} '
-        f'Supported types: gitlab, github'
+        f'Supported types: gitlab, github, generic'
     )
 
 

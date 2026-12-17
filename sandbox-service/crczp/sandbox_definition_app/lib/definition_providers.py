@@ -3,15 +3,26 @@
 import base64
 import json
 import re
+import ssl
+import stat
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, override
 from urllib.parse import ParseResult, urlparse
 
 import gitlab
 import requests
 import structlog
+import urllib3
+from dulwich.client import HTTPProxyUnauthorized, HTTPUnauthorized, get_transport_and_path
+from dulwich.errors import GitProtocolError, NotGitRepository, NotTreeError
+from dulwich.object_store import tree_lookup_path
+from dulwich.objects import Blob, Commit, ObjectID
+from dulwich.refs import Ref
+from dulwich.repo import MemoryRepo
 from github import (
     Auth,
     BadCredentialsException,
@@ -30,7 +41,19 @@ from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration, TopologyCa
 
 LOG = structlog.get_logger()
 CRCZP_GIT_PREFIX = 'repos'
+GIT_REQUEST_TIMEOUT_SECONDS = 60
 FULL_COMMIT_ID = re.compile(r'[0-9a-fA-F]{40}')
+BRANCH_PREFIX = 'refs/heads/'
+TAG_PREFIX = 'refs/tags/'
+PEELED_SUFFIX = '^{}'
+NOT_OUR_REF = 'not our ref'
+REJECTED_ACCESS_ERRORS = (HTTPUnauthorized, HTTPProxyUnauthorized, NotGitRepository)
+TRANSPORT_ERRORS = (
+    *REJECTED_ACCESS_ERRORS,
+    GitProtocolError,
+    urllib3.exceptions.HTTPError,
+    OSError,
+)
 
 # PyGithub otherwise sleeps until the rate limit resets, up to an hour, past the request timeout.
 # urllib3 still waits out a Retry-After answer (secondary limits) in full: rare at our request rate.
@@ -346,3 +369,180 @@ def _gitlab_error(
     return exceptions.GitError(
         f'GitLab API error {exc.response_code} while reading {what}: {reason}'
     )
+
+
+@dataclass(frozen=True)
+class GitRef:
+    """A branch or tag of a git repository."""
+
+    name: str
+    sha: str
+
+
+class GenericGitProvider(DefinitionProvider):
+    """
+    Definition provider for any git server speaking the smart HTTP protocol.
+
+    Authenticates with HTTP basic auth, using the configured git user and the token of the server.
+    Files are fetched in memory, without the history of their commit.
+    """
+
+    def __init__(self, url: str, config: CrczpConfiguration) -> None:
+        super().__init__(url, config)
+        self.validate_https(url)
+        self.url = url
+        self._client, self._path = get_transport_and_path(
+            url,
+            username=config.git_user if self.git_access_token else None,
+            password=self.git_access_token,
+            timeout=GIT_REQUEST_TIMEOUT_SECONDS,
+            pool_manager=self._pool_manager(config),
+        )
+
+    @staticmethod
+    def _pool_manager(config: CrczpConfiguration) -> urllib3.PoolManager | None:
+        """
+        Build the HTTP pool manager that verifies the server certificate as configured.
+
+        Skipping verification disables it. Otherwise the configured CA file or directory
+        replaces the system trust store; with none configured, dulwich's default applies.
+        """
+        if config.git_skip_ssl_verification:
+            return urllib3.PoolManager(cert_reqs='CERT_NONE')
+        trust_location = config.ssl_ca_certificate_verify
+        if not trust_location:
+            return None
+        if Path(trust_location).is_dir():
+            return urllib3.PoolManager(cert_reqs='CERT_REQUIRED', ca_cert_dir=trust_location)
+        return urllib3.PoolManager(cert_reqs='CERT_REQUIRED', ca_certs=trust_location)
+
+    @override
+    def get_file(self, path: str, rev: str) -> str:
+        """
+        Get the text of a file at a rev; a branch, a tag or a full commit id.
+
+        Only the trees of the commit and the blob of the file are fetched where the server
+        supports partial fetches; a server without them sends the whole commit, blob included.
+        """
+        sha = self.get_rev_sha(rev)
+        repository = self._fetch_object(sha, f'commit {sha}', depth=1, filter_spec=b'blob:none')
+        commit = repository[ObjectID(sha.encode())]
+        if not isinstance(commit, Commit):
+            raise exceptions.GitError(f"Rev '{rev}' is not a commit in {self.url}")
+        try:
+            mode, blob_sha = tree_lookup_path(repository.__getitem__, commit.tree, path.encode())
+        except (KeyError, NotTreeError) as exc:
+            raise exceptions.GitNotFoundError(
+                f"Cannot find '{path}' in {self.url} [rev: '{rev}']"
+            ) from exc
+        if stat.S_ISDIR(mode):
+            raise exceptions.GitError(f"Path '{path}' is a directory in {self.url} [rev: '{rev}']")
+        if blob_sha not in repository:
+            repository = self._fetch_object(blob_sha.decode(), f"file '{path}' at {sha}")
+        blob = repository[blob_sha]
+        if not isinstance(blob, Blob):
+            raise exceptions.GitError(f"Path '{path}' is not a file in {self.url} [rev: '{rev}']")
+        try:
+            return blob.data.decode()
+        except UnicodeDecodeError as exc:
+            raise exceptions.GitError(f"File '{path}' in {self.url} is not UTF-8 text") from exc
+
+    @override
+    def get_refs(self) -> list[GitRef]:
+        """Return the branches and tags of the repository."""
+        return [
+            GitRef(name.removeprefix(BRANCH_PREFIX).removeprefix(TAG_PREFIX), sha)
+            for name, sha in self._get_advertised_refs().items()
+        ]
+
+    @override
+    def get_rev_sha(self, rev: str) -> str:
+        """
+        Resolve a branch, a tag or a full commit id to a commit id.
+
+        A full commit id is returned as given; its existence is checked when its files are read.
+        """
+        if FULL_COMMIT_ID.fullmatch(rev):
+            return rev.lower()
+        refs = self._get_advertised_refs()
+        for prefix in (BRANCH_PREFIX, TAG_PREFIX):
+            if f'{prefix}{rev}' in refs:
+                return refs[f'{prefix}{rev}']
+        raise exceptions.GitNotFoundError(f"Cannot find the rev '{rev}' in {self.url}")
+
+    def _get_advertised_refs(self) -> dict[str, str]:
+        """Map each branch and tag ref name to its commit id, tags peeled to the commit."""
+        try:
+            advertised = self._client.get_refs(
+                self._path.encode(), ref_prefix=[BRANCH_PREFIX.encode(), TAG_PREFIX.encode()]
+            ).refs
+        except TRANSPORT_ERRORS as exc:
+            raise _transport_error(exc, f'the refs of {self.url}') from exc
+        refs: dict[str, str] = {}
+        for raw_name, raw_sha in sorted(
+            advertised.items(), key=lambda entry: entry[0].endswith(PEELED_SUFFIX.encode())
+        ):
+            name = raw_name.decode().removesuffix(PEELED_SUFFIX)
+            if raw_sha is not None and name.startswith((BRANCH_PREFIX, TAG_PREFIX)):
+                refs[name] = raw_sha.decode()
+        return refs
+
+    def _fetch_object(
+        self, sha: str, what: str, *, depth: int | None = None, filter_spec: bytes | None = None
+    ) -> MemoryRepo:
+        """
+        Fetch one object into a new in-memory repository, with the objects it reaches that the
+        depth and the filter let through.
+        """
+        wanted = ObjectID(sha.encode())
+
+        def determine_wants(
+            refs: Mapping[Ref, ObjectID], depth: int | None = None
+        ) -> list[ObjectID]:
+            del refs, depth
+            return [wanted]
+
+        repository = MemoryRepo()
+        try:
+            self._client.fetch(
+                self._path.encode(),
+                repository,
+                determine_wants=determine_wants,
+                depth=depth,
+                filter_spec=filter_spec,
+            )
+            repository.get_object(wanted)
+        except TRANSPORT_ERRORS as exc:
+            if isinstance(exc, GitProtocolError) and f'{NOT_OUR_REF} {sha}' in str(exc):
+                raise exceptions.GitError(
+                    f'The git server {self.url} refused to serve commit {sha}, which no branch '
+                    'or tag points at. The server must speak git protocol v2 or allow such '
+                    'requests (uploadpack.allowReachableSHA1InWant).'
+                ) from exc
+            raise _transport_error(exc, f'{what} of {self.url}') from exc
+        except KeyError as exc:
+            raise exceptions.GitError(f'The {what} is not in {self.url}') from exc
+        return repository
+
+
+def _transport_error(exc: Exception, what: str) -> exceptions.GitError:
+    """Turn a git transport failure into a GitError that says what went wrong."""
+    if isinstance(exc, REJECTED_ACCESS_ERRORS):
+        return exceptions.GitError(
+            f'The git server refused to serve {what}: {type(exc).__name__}. The repository does '
+            'not exist, or the configured access token cannot read it.'
+        )
+    if _is_tls_failure(exc):
+        return exceptions.GitError(
+            f'The TLS connection to the git server failed while reading {what}. If its '
+            'certificate is self-signed or from a private CA, add the CA to '
+            'ssl_ca_certificate_verify, or set git_skip_ssl_verification.'
+        )
+    return exceptions.GitUnavailableError(f'Cannot reach the git server to read {what}: {exc}')
+
+
+def _is_tls_failure(exc: BaseException | None) -> bool:
+    """Tell whether an exception, or the reason it wraps, is a TLS handshake or cert error."""
+    if isinstance(exc, ssl.SSLError | urllib3.exceptions.SSLError):
+        return True
+    return isinstance(exc, urllib3.exceptions.MaxRetryError) and _is_tls_failure(exc.reason)
