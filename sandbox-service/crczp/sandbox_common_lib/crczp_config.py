@@ -206,6 +206,7 @@ class GitType(Enum):
     GITLAB = 1
     INTERNAL = 2  # DEPRECATED
     GITHUB = 3
+    GENERIC = 4
 
 
 class OpenStackConsoleType(Enum):
@@ -344,6 +345,8 @@ class CrczpConfiguration(YamlModel):
     # Sandbox creation configuration
     git_user: YamlStr = GIT_USER
     git_providers: GitProviders = Field(default_factory=dict)
+    # Base URLs of git servers read through plain git instead of the GitLab or GitHub API.
+    git_generic_servers: list[YamlStr] = Field(default_factory=list)
 
     # Deprecated git values
     git_access_token: YamlStr = GIT_TOKEN
@@ -425,6 +428,13 @@ class CrczpConfiguration(YamlModel):
     @classmethod
     def _valid_git_providers(cls, git_providers: dict[str, str]) -> dict[str, str]:
         return crczp_config_validation.normalize_git_providers(cls, git_providers)
+
+    @field_validator('git_generic_servers')
+    @classmethod
+    def _valid_git_generic_servers(cls, git_generic_servers: list[str]) -> list[str]:
+        for server in git_generic_servers:
+            crczp_config_validation.validate_git_rest_url(cls, server)
+        return [server if server.endswith('/') else f'{server}/' for server in git_generic_servers]
 
     @classmethod
     def _fix_node(cls, node: MappingNode) -> None:

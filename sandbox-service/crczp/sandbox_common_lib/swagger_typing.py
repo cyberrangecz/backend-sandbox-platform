@@ -36,6 +36,9 @@ class SandboxDefinitionSerializer(serializers.Serializer[Any]):
     rev = serializers.CharField(help_text='Git revision used')
     created_by = UserSerializer()
     pool_count = serializers.IntegerField(help_text='Number of pools using the definition')
+    hidden_pool_count = serializers.IntegerField(
+        help_text='Number of hidden pools using the definition'
+    )
 
 
 class DefinitionRequestSerializer(serializers.Serializer[Any]):
@@ -54,6 +57,9 @@ class PoolResponseSerializer(serializers.Serializer[Any]):
         read_only=True, default=0, help_text='Current number of SandboxAllocationUnits'
     )
     max_size = serializers.IntegerField(help_text='Maximum number of SandboxAllocationUnits')
+    hidden = serializers.BooleanField(
+        help_text='Whether the pool is left out of the pool list by default.'
+    )
     lock_id = serializers.IntegerField(read_only=True)
     rev = serializers.CharField(read_only=True, help_text='Name of used git branch')
     rev_sha = serializers.CharField(read_only=True, help_text='SHA of used git branch')
@@ -69,6 +75,9 @@ class PoolRequestSerializer(serializers.Serializer[Any]):
     max_size = serializers.IntegerField(help_text='Maximum number of SandboxAllocationUnits')
     send_emails = serializers.BooleanField(
         help_text='Send email notifications of allocation progress.', required=False
+    )
+    hidden = serializers.BooleanField(
+        help_text='Leave the pool out of the pool list unless it is requested.', required=False
     )
 
 

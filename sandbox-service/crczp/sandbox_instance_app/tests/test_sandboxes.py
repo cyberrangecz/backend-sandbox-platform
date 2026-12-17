@@ -4,6 +4,7 @@ import zipfile
 from unittest import mock
 
 import pytest
+from django.core.cache import cache
 from django.db import IntegrityError
 from django.http import Http404
 
@@ -91,6 +92,43 @@ class TestGenerateRoleKeypairs:
         existing.refresh_from_db()
         assert existing.private_key == 'priv'
         assert existing.public_key == 'pub'
+
+
+class TestGetTopologyInstance:
+    """Tests for the caching of topology instances."""
+
+    @pytest.fixture(autouse=True)
+    def clear_cache(self):
+        """Isolate the process-global LocMem cache between tests."""
+        cache.clear()
+        yield
+        cache.clear()
+
+    def test_cached_instance_makes_no_definition_or_containers_fetch(self, mocker):
+        """Test that a cached topology instance is returned without any git lookup."""
+        sandbox = mocker.Mock(id=SANDBOX_ID)
+        cache.set(sandboxes.get_cache_key(sandbox), 'cached-instance')
+        fetch = mocker.patch(
+            'crczp.sandbox_instance_app.lib.sandboxes.get_topology_definition_and_containers'
+        )
+
+        assert sandboxes.get_topology_instance(sandbox) == 'cached-instance'
+        fetch.assert_not_called()
+
+    def test_missing_instance_is_built_once_and_cached(self, mocker):
+        """Test that a cache miss fetches the definition, builds the instance and caches it."""
+        sandbox = mocker.Mock(id=SANDBOX_ID)
+        fetch = mocker.patch(
+            'crczp.sandbox_instance_app.lib.sandboxes.get_topology_definition_and_containers',
+            return_value=('definition', 'containers'),
+        )
+        client = mocker.patch('crczp.sandbox_instance_app.lib.sandboxes.utils.get_terraform_client')
+        client.return_value.get_enriched_topology_instance.return_value = 'built-instance'
+
+        assert sandboxes.get_topology_instance(sandbox) == 'built-instance'
+        assert sandboxes.get_topology_instance(sandbox) == 'built-instance'
+        fetch.assert_called_once_with(sandbox)
+        client.return_value.get_enriched_topology_instance.assert_called_once()
 
 
 class TestSandboxesManipulation:

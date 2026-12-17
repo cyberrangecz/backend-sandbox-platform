@@ -121,6 +121,10 @@ class Pool(models.Model):
             'Visibility to other instructors. If False, pool is only visible to owner and admins.'
         ),
     )
+    hidden = models.BooleanField(
+        default=False,
+        help_text='If True, the pool is left out of the pool list unless explicitly requested.',
+    )
 
     class Meta:  # pylint: disable=too-few-public-methods
         """Meta options for Pool model."""
@@ -158,6 +162,7 @@ class SandboxAllocationUnit(OrderedByIdModel):
     """Represents a single sandbox allocation unit within a pool."""
 
     id: int
+    pool_id: int
     sandbox: 'Sandbox'
     allocation_request: 'AllocationRequest'
     cleanup_request: 'CleanupRequest'
@@ -365,12 +370,12 @@ class AllocationRequest(SandboxRequest):
         on_delete=models.CASCADE,
         related_name='allocation_request',
     )
-    netbird_job_id = models.TextField(
+    netbird_job_id: 'models.TextField[str | None, str | None]' = models.TextField(
         null=True,
         blank=True,
         help_text='The RQ job that provisions NetBird for the sandbox; null once it is settled.',
     )
-    netbird_error = models.TextField(
+    netbird_error: 'models.TextField[str | None, str | None]' = models.TextField(
         null=True,
         blank=True,
         help_text='Why the latest NetBird job left the VPN incomplete; null when it '
@@ -778,7 +783,7 @@ class SandboxNetbirdAccess(models.Model):
         default=None,
         help_text="Netbird setup key ID for this role's access group.",
     )
-    access_setup_key_value = models.TextField(
+    access_setup_key_value: 'models.TextField[str | None, str | None]' = models.TextField(
         null=True,
         default=None,
         help_text="Plaintext setup key for this role's access group.",
@@ -845,7 +850,7 @@ class SandboxNetbirdResources(models.Model):
         default=None,
         help_text='Netbird setup key ID used by the agent on the entrypoint VM.',
     )
-    host_setup_key_value = models.TextField(
+    host_setup_key_value: 'models.TextField[str | None, str | None]' = models.TextField(
         null=True,
         default=None,
         help_text='Plaintext setup key for the entrypoint host agent.',

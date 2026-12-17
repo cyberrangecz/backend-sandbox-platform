@@ -112,6 +112,19 @@ class GetOnlyPaginationSchema(AutoSchema):
         ),
         **{k: v for k, v in utils.ERROR_RESPONSES.items() if k in [401, 403, 500]},
     },
+    parameters=[
+        OpenApiParameter(
+            name='include_hidden',
+            type=bool,
+            location=OpenApiParameter.QUERY,
+            description=(
+                'Also list pools whose hidden flag is true. '
+                'Without it, such pools are left out of the list.'
+            ),
+            required=False,
+            default=False,
+        ),
+    ],
 )
 class PoolListCreateView(SortableViewMixin, generics.ListCreateAPIView[Any]):
     """
@@ -133,8 +146,17 @@ class PoolListCreateView(SortableViewMixin, generics.ListCreateAPIView[Any]):
         'rev_sha',
         'comment',
         'visible',
+        'hidden',
         'send_emails',
     )
+
+    @override
+    def get_queryset(self) -> QuerySet[Pool]:
+        """Leaves out pools with hidden true unless the request sets include_hidden to true."""
+        queryset = super().get_queryset()
+        if self.request.GET.get('include_hidden', 'false').lower() == 'true':
+            return queryset
+        return queryset.filter(hidden=False)
 
     @extend_schema(
         request=OpenApiRequest(PoolRequestSerializer),

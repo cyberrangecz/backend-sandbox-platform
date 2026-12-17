@@ -15,7 +15,7 @@ from crczp.sandbox_instance_app.models import Pool
 pytestmark = pytest.mark.django_db
 
 
-def make_pool(definition, created_by, uuid):
+def make_pool(definition, created_by, uuid, hidden=False):
     """Create a pool using the given definition."""
     return Pool.objects.create(
         definition=definition,
@@ -24,6 +24,7 @@ def make_pool(definition, created_by, uuid):
         public_management_key='ssh-rsa',
         uuid=uuid,
         created_by=created_by,
+        hidden=hidden,
     )
 
 
@@ -57,6 +58,23 @@ class TestPoolCount:
 
         counts = {item['id']: item['pool_count'] for item in results}
         assert [counts[definition.id], counts[other.id], counts[idle.id]] == [1, 2, 0]
+
+    def test_hidden_pools_are_counted_apart_and_stay_in_the_pool_count(
+        self, definition, created_by
+    ):
+        other = Definition.objects.create(name='o', url='u2', rev='r', created_by=created_by)
+        make_pool(definition, created_by, 'a', hidden=True)
+        make_pool(definition, created_by, 'b', hidden=True)
+        make_pool(definition, created_by, 'c')
+        make_pool(other, created_by, 'd')
+        detail_url = reverse('definition-detail', kwargs={'definition_id': definition.id})
+
+        detail = APIClient().get(detail_url).data
+        results = APIClient().get(reverse('definition-list')).data['results']
+
+        hidden_counts = {item['id']: item['hidden_pool_count'] for item in results}
+        assert (detail['pool_count'], detail['hidden_pool_count']) == (3, 2)
+        assert [hidden_counts[definition.id], hidden_counts[other.id]] == [2, 0]
 
     def test_list_reads_the_pool_table_in_a_constant_number_of_queries(
         self, definition, created_by

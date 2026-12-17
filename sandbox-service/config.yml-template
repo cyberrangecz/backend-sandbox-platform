@@ -99,6 +99,12 @@ application_configuration:
         #"https://github.com/<organization>/": "fine-grained-access-token",
     }
 
+    # Base URLs of git servers read through plain git (dulwich) instead of the GitLab or GitHub API,
+    # for any server speaking the smart HTTP protocol. Each also needs a git_providers entry for its
+    # credentials. A server not listed here is a GitHub server when its host contains "github.",
+    # otherwise a GitLab server.
+    #git_generic_servers: []
+
     # Whether to skip TLS certificate verification of Git servers, in GitLab API calls and in the
     # Ansible runner's git.
     git_skip_ssl_verification: false

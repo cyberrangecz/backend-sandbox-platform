@@ -45,15 +45,17 @@ def get_git_token(url: str, config: CrczpConfiguration) -> str | None:
     return config.git_providers[max(matches, key=len)] if matches else None
 
 
-def get_git_type(rest_server: str) -> GitType:
+def get_git_type(url: str, config: CrczpConfiguration) -> GitType:
     """
-    Takes git server url.
-    Returns corresponding git type.
+    Takes a git server url or a repository url on it.
+    Returns the git type: GENERIC for a server listed in git_generic_servers, else
+    GITHUB for a github host and GITLAB for any other.
     """
-    if 'github.' in rest_server:
+    if any(url.startswith(server) for server in config.git_generic_servers):
+        return GitType.GENERIC
+    if 'github.' in url:
         return GitType.GITHUB
-    else:
-        return GitType.GITLAB
+    return GitType.GITLAB
 
 
 def _is_host_wide(provider_url: str) -> bool:

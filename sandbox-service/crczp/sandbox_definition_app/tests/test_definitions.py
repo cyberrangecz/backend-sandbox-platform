@@ -5,11 +5,16 @@ import io
 import pytest
 from django.conf import settings
 from django.core.cache import caches
+from github import GithubRetry
 
 from crczp.sandbox_common_lib import exceptions
 from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration, TopologyCacheMode
 from crczp.sandbox_definition_app.lib import definitions
-from crczp.sandbox_definition_app.lib.definition_providers import GitlabProvider
+from crczp.sandbox_definition_app.lib.definition_providers import (
+    GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS,
+    GitHubProvider,
+    GitlabProvider,
+)
 from crczp.sandbox_definition_app.models import Definition
 from crczp.topology_definition.yaml_model import YamlModelError
 
@@ -257,31 +262,191 @@ class TestGetDefinition:
         assert cache.get(cache_key) == 'fresh-def'
 
 
+class TestGetDefinitionAgainstGitHub:
+    """Tests that cached definitions never reach the GitHub API."""
+
+    URL = 'https://github.com/org/repo.git'
+
+    @pytest.fixture(autouse=True)
+    def github_client(self, mocker):
+        """Patch the PyGithub client and isolate the process-global topology cache."""
+        caches['topology_cache'].clear()
+        yield mocker.patch('crczp.sandbox_definition_app.lib.definition_providers.Github')
+        caches['topology_cache'].clear()
+
+    @pytest.mark.parametrize('mode', [TopologyCacheMode.AGGRESSIVE, TopologyCacheMode.FRESH_IMPORT])
+    def test_cache_hit_makes_no_github_request(self, github_client, mode):
+        """Test that a cached definition is served without a repository lookup."""
+        config = CrczpConfiguration.model_construct(topology_cache_mode=mode)
+        caches['topology_cache'].set(
+            f'definition-{self.URL}-rev-sha-main-topology-v2', 'cached-def'
+        )
+
+        assert definitions.get_definition(self.URL, 'main', config) == 'cached-def'
+        github_client.return_value.get_repo.assert_not_called()
+
+    def test_github_provider_looks_up_repository_once_and_lazily(self, github_client):
+        """Test that the repository is fetched on first use only."""
+        provider = GitHubProvider(self.URL, CrczpConfiguration.model_construct())
+        github_client.return_value.get_repo.assert_not_called()
+
+        assert provider.repo is provider.repo
+        github_client.return_value.get_repo.assert_called_once_with('org/repo')
+
+    def test_github_client_fails_fast_on_rate_limit(self, github_client):
+        """Test that the client is built with a retry policy capping the rate limit wait."""
+        GitHubProvider(self.URL, CrczpConfiguration.model_construct())
+
+        retry = github_client.call_args.kwargs['retry']
+        assert isinstance(retry, GithubRetry)
+        assert retry.max_rate_limit_wait == GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS
+
+
 class TestGetContainers:
-    """Only a missing containers.yml means a definition has no containers."""
+    """Tests for fetching and caching containers.yml."""
 
     CFG = CrczpConfiguration.model_construct()
+    KEY = 'containers-url-rev-sha-stable-sha-containers-v1'
+
+    @pytest.fixture(autouse=True)
+    def clear_topology_cache(self):
+        """Isolate the process-global LocMem topology cache between tests."""
+        caches['topology_cache'].clear()
+        yield
+        caches['topology_cache'].clear()
 
     @pytest.fixture
     def provider(self, mocker):
-        """The mocked provider get_containers reads from."""
+        """Return a provider mock resolving every rev to a stable sha."""
         provider = mocker.MagicMock()
+        provider.get_rev_sha.return_value = 'stable-sha'
         mocker.patch(
-            'crczp.sandbox_definition_app.lib.definitions.get_def_provider', return_value=provider
+            'crczp.sandbox_definition_app.lib.definitions.get_def_provider',
+            return_value=provider,
         )
         return provider
 
-    def test_missing_file_means_no_containers(self, provider):
+    def test_result_is_cached(self, mocker, provider):
+        """Test that the file is read once and the loaded containers are cached."""
+        provider.get_file.return_value = 'containers-text'
+        load = mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.load_docker_containers',
+            return_value='containers',
+        )
+
+        assert definitions.get_containers('url', 'rev', self.CFG) == 'containers'
+        assert definitions.get_containers('url', 'rev', self.CFG) == 'containers'
+        provider.get_file.assert_called_once_with('containers.yml', 'stable-sha')
+        load.assert_called_once()
+        assert caches['topology_cache'].get(self.KEY) == 'containers'
+
+    def test_missing_file_is_cached(self, provider):
+        """Test that a repository without containers.yml is asked only once."""
         provider.get_file.side_effect = exceptions.GitNotFoundError('missing')
+
         assert definitions.get_containers('url', 'rev', self.CFG) is None
+        assert definitions.get_containers('url', 'rev', self.CFG) is None
+        provider.get_file.assert_called_once()
 
     @pytest.mark.parametrize(
         'error', [exceptions.GitUnavailableError('rate limited'), exceptions.GitError('rejected')]
     )
-    def test_other_git_errors_propagate(self, provider, error):
+    def test_other_git_errors_are_raised_and_not_cached(self, provider, error):
+        """Test that a failure other than a missing file is neither hidden nor cached."""
         provider.get_file.side_effect = error
+
         with pytest.raises(type(error)):
             definitions.get_containers('url', 'rev', self.CFG)
+        assert caches['topology_cache'].get(self.KEY, 'absent') == 'absent'
+
+    def test_force_refresh_bypasses_cache(self, mocker, provider):
+        """Test that force_refresh refetches and refreshes the cached entry."""
+        provider.get_file.return_value = 'fresh-text'
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.load_docker_containers',
+            return_value='fresh',
+        )
+        caches['topology_cache'].set(self.KEY, 'stale')
+
+        assert definitions.get_containers('url', 'rev', self.CFG, force_refresh=True) == 'fresh'
+        assert caches['topology_cache'].get(self.KEY) == 'fresh'
+
+
+class TestCachedFiles:
+    """Tests for caching Dockerfiles and the variables file."""
+
+    CFG = CrczpConfiguration.model_construct()
+    VARIABLES_TEXT = 'port:\n  type: port\n  min: 1000\n'
+
+    @pytest.fixture(autouse=True)
+    def clear_topology_cache(self):
+        """Isolate the process-global LocMem topology cache between tests."""
+        caches['topology_cache'].clear()
+        yield
+        caches['topology_cache'].clear()
+
+    @pytest.fixture
+    def provider(self, mocker):
+        """Return a provider mock resolving every rev to a stable sha."""
+        provider = mocker.MagicMock()
+        provider.get_rev_sha.return_value = 'stable-sha'
+        mocker.patch(
+            'crczp.sandbox_definition_app.lib.definitions.get_def_provider',
+            return_value=provider,
+        )
+        return provider
+
+    def test_dockerfile_is_cached(self, provider):
+        """A Dockerfile is read once per commit and path."""
+        provider.get_file.return_value = 'FROM debian'
+
+        for _ in range(2):
+            assert definitions.get_dockerfile('url', 'rev', self.CFG, 'web') == 'FROM debian'
+        provider.get_file.assert_called_once_with('web/Dockerfile', 'stable-sha')
+
+    def test_dockerfiles_of_other_paths_are_cached_apart(self, provider):
+        """Each Dockerfile path has its own cache entry."""
+        provider.get_file.side_effect = lambda path, rev_sha: path
+
+        assert definitions.get_dockerfile('url', 'rev', self.CFG, 'web') == 'web/Dockerfile'
+        assert definitions.get_dockerfile('url', 'rev', self.CFG, 'db') == 'db/Dockerfile'
+
+    def test_dockerfile_force_refresh_bypasses_cache(self, provider):
+        """force_refresh reads the Dockerfile again and refreshes the cached entry."""
+        provider.get_file.side_effect = ['stale', 'fresh']
+
+        definitions.get_dockerfile('url', 'rev', self.CFG, 'web')
+        assert definitions.get_dockerfile('url', 'rev', self.CFG, 'web', force_refresh=True) == (
+            'fresh'
+        )
+        assert definitions.get_dockerfile('url', 'rev', self.CFG, 'web') == 'fresh'
+
+    def test_missing_dockerfile_is_raised_and_not_cached(self, provider):
+        """A missing Dockerfile raises GitNotFoundError on every read."""
+        provider.get_file.side_effect = exceptions.GitNotFoundError('missing')
+
+        for _ in range(2):
+            with pytest.raises(exceptions.GitNotFoundError):
+                definitions.get_dockerfile('url', 'rev', self.CFG, 'web')
+        assert provider.get_file.call_count == 2
+
+    def test_variables_are_cached(self, provider):
+        """The variables file is read and parsed once per commit."""
+        provider.get_file.return_value = self.VARIABLES_TEXT
+
+        for _ in range(2):
+            (variable,) = definitions.get_variables('url', 'rev', self.CFG)
+            assert (variable.name, variable.type, variable.min) == ('port', 'port', 1000)
+        provider.get_file.assert_called_once_with('variables.yml', 'stable-sha')
+
+    def test_variables_git_error_keeps_type_and_is_not_cached(self, provider):
+        """A failed read keeps its GitError type, gains the file name and is retried next time."""
+        provider.get_file.side_effect = exceptions.GitUnavailableError('rate limited')
+
+        for _ in range(2):
+            with pytest.raises(exceptions.GitUnavailableError, match='variables.yml'):
+                definitions.get_variables('url', 'rev', self.CFG)
+        assert provider.get_file.call_count == 2
 
 
 class TestGetDefProvider:  # pylint: disable=too-few-public-methods
