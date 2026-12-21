@@ -917,5 +917,7 @@ def request_exception_handler(job: Job, _exc_type: Any, _exc_value: Any, _traceb
             request_handler.cancel_request(request)
         except exceptions.ValidationError:
             LOG.info('Request already finished, nothing to cancel', request=request.id)
-        if isinstance(request_handler, CleanupRequestHandler):
+        if isinstance(request_handler, CleanupRequestHandler) and isinstance(
+            request, CleanupRequest
+        ):
             request_handler.retry_request(request)
