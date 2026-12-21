@@ -5,6 +5,7 @@ Definition Service module for Definition management.
 import io
 import os
 import re
+from collections.abc import Callable
 from typing import TextIO
 
 import structlog
@@ -21,6 +22,7 @@ from crczp.sandbox_common_lib.crczp_config import CrczpConfiguration, GitType, T
 from crczp.sandbox_definition_app import serializers
 from crczp.sandbox_definition_app.lib.definition_providers import (
     DefinitionProvider,
+    GenericGitProvider,
     GitHubProvider,
     GitlabProvider,
 )
@@ -35,6 +37,7 @@ SANDBOX_DEFINITION_FILENAME = 'topology.yml'
 DOCKER_CONTAINERS_FILENAME = 'containers.yml'
 DOCKERFILE_FILENAME = 'Dockerfile'
 VARIABLES_FILENAME = 'variables.yml'
+CACHE_MISS = object()
 EBS_SNAPSHOT_ID = re.compile(r'snap-([0-9a-f]{8}|[0-9a-f]{17})')
 
 
@@ -47,13 +50,13 @@ def create_definition(url: str, created_by: User | None, rev: str = 'master') ->
     :return: New definition instance
     """
     force_refresh = (
-        git_config.get_git_type(url) == GitType.GITHUB
+        git_config.get_git_type(url, settings.CRCZP_CONFIG) == GitType.GITHUB
         and settings.CRCZP_CONFIG.topology_cache_mode is TopologyCacheMode.FRESH_IMPORT
     )
     top_def = get_definition(url, rev, settings.CRCZP_CONFIG, force_refresh=force_refresh)
     validate_build_requirements(top_def)
     validate_topology_definition(top_def)
-    validate_docker_containers(url, rev, settings.CRCZP_CONFIG)
+    validate_docker_containers(url, rev, settings.CRCZP_CONFIG, force_refresh=force_refresh)
 
     client = utils.get_terraform_client()
     client.validate_topology_definition(top_def)
@@ -125,63 +128,77 @@ def get_definition(
     :return: Topology definition
     :raise: GitError if GIT error occurs, ValidationError if definition is incorrect
     """
-    cache = caches['topology_cache']
-    provider = get_def_provider(url, config)
-    rev_sha = provider.get_rev_sha(rev)
+
+    def read(provider: DefinitionProvider, rev_sha: str) -> TopologyDefinition:
+        try:
+            definition = provider.get_file(SANDBOX_DEFINITION_FILENAME, rev_sha)
+        except exceptions.GitError as ex:
+            raise type(ex)(
+                f'Failed to get sandbox definition file {SANDBOX_DEFINITION_FILENAME}.\n' + str(ex)
+            ) from ex
+        top_def = load_definition(io.StringIO(definition))
+        validate_topology_definition(top_def)
+        return top_def
+
     # The cache holds pickled TopologyDefinitions; the suffix changes with their class layout
     # (v2: pydantic models), so a pickle of an older layout is never read back.
-    cache_key = f'definition-{url}-rev-sha-{rev_sha}-topology-v2'
-    if not force_refresh:
-        top_def = cache.get(cache_key, None)
-        if top_def is not None:
-            return top_def
-
-    try:
-        definition = provider.get_file(SANDBOX_DEFINITION_FILENAME, rev_sha)
-    except exceptions.GitError as ex:
-        raise type(ex)(
-            f'Failed to get sandbox definition file {SANDBOX_DEFINITION_FILENAME}.\n' + str(ex)
-        ) from ex
-
-    top_def = load_definition(io.StringIO(definition))
-    validate_topology_definition(top_def)
-    cache.set(cache_key, top_def)
-    return top_def
+    return _read_cached(url, rev, config, 'definition', 'topology-v2', read, force_refresh)
 
 
-def get_containers(url: str, rev: str, config: CrczpConfiguration) -> DockerContainers | None:
+def get_containers(
+    url: str, rev: str, config: CrczpConfiguration, *, force_refresh: bool = False
+) -> DockerContainers | None:
     """Get containers.yml file content as DockerContainers if the file exists, None otherwise.
 
+    The result, a missing file included, is cached in the topology cache like the topology
+    definition. Failures other than a missing file are not cached.
+
     :param url: URL of sandbox definition Git repository
     :param rev: Revision of the repository
     :param config: CrczpConfiguration
+    :param force_refresh: Skip the cache read and fetch fresh, still refreshing the cache entry
     :return: DockerContainers, None if not found
+    :raise: GitError if the repository cannot be read, ValidationError if the file is incorrect
     """
-    try:
-        provider = get_def_provider(url, config)
-        containers = provider.get_file(DOCKER_CONTAINERS_FILENAME, rev)
-    except exceptions.GitNotFoundError:
-        return None
 
-    return load_docker_containers(io.StringIO(containers))
+    def read(provider: DefinitionProvider, rev_sha: str) -> DockerContainers | None:
+        try:
+            return load_docker_containers(
+                io.StringIO(provider.get_file(DOCKER_CONTAINERS_FILENAME, rev_sha))
+            )
+        except exceptions.GitNotFoundError:
+            return None
+
+    return _read_cached(url, rev, config, 'containers', 'containers-v1', read, force_refresh)
 
 
-def get_dockerfile(url: str, rev: str, config: CrczpConfiguration, path: str) -> str:
-    """Det Dockerfile from the gitlab repository as string
+def get_dockerfile(
+    url: str, rev: str, config: CrczpConfiguration, path: str, *, force_refresh: bool = False
+) -> str:
+    """Get a Dockerfile from the repository as string, cached in the topology cache.
 
     :param url: URL of sandbox definition Git repository
     :param rev: Revision of the repository
     :param config: CrczpConfiguration
-    :param path: Path to Dockerfile in the repository
+    :param path: Path to the directory of the Dockerfile in the repository
+    :param force_refresh: Skip the cache read and fetch fresh, still refreshing the cache entry
     :return: Dockerfile as str
     :raise: GitError if GIT error occurs
     """
-    provider = get_def_provider(url, config)
-    return provider.get_file(os.path.join(path, DOCKERFILE_FILENAME), rev)
+    dockerfile_path = os.path.join(path, DOCKERFILE_FILENAME)
+    return _read_cached(
+        url,
+        rev,
+        config,
+        'file',
+        dockerfile_path,
+        lambda provider, rev_sha: provider.get_file(dockerfile_path, rev_sha),
+        force_refresh,
+    )
 
 
 def get_variables(url: str, rev: str, config: CrczpConfiguration) -> list[Variable]:
-    """Get APG variables file contents as an array of Variable object.
+    """Get APG variables file contents as an array of Variable object, cached in the topology cache.
 
     :param url: URL of sandbox definition Git repository
     :param rev: Revision of the repository
@@ -190,12 +207,23 @@ def get_variables(url: str, rev: str, config: CrczpConfiguration) -> list[Variab
     :raise: GitError if GIT error occurs
     """
     try:
-        provider = get_def_provider(url, config)
-        variables_file = provider.get_file(VARIABLES_FILENAME, rev)
+        return _read_cached(
+            url,
+            rev,
+            config,
+            'variables',
+            VARIABLES_FILENAME,
+            lambda provider, rev_sha: _load_variables(
+                provider.get_file(VARIABLES_FILENAME, rev_sha)
+            ),
+        )
     except exceptions.GitError as ex:
         raise type(ex)(
             f'Unable to retrieve {VARIABLES_FILENAME} file from repository.\n' + str(ex)
         ) from ex
+
+
+def _load_variables(variables_file: str) -> list[Variable]:
     var_list = yaml.safe_load(variables_file)
 
     variables = []
@@ -212,16 +240,50 @@ def get_variables(url: str, rev: str, config: CrczpConfiguration) -> list[Variab
     return variables
 
 
+def _read_cached[T](
+    url: str,
+    rev: str,
+    config: CrczpConfiguration,
+    kind: str,
+    entry: str,
+    read: Callable[[DefinitionProvider, str], T],
+    force_refresh: bool = False,
+) -> T:
+    """
+    Return what read makes of the repository at the commit the rev resolves to, served from the
+    topology cache when present and stored there otherwise; an exception read raises is not
+    cached.
+
+    :param kind: Names what is read; leads the cache key.
+    :param entry: Tells apart the entries of one kind at one commit; ends the cache key.
+    :param read: Reads from the provider at the resolved rev.
+    :param force_refresh: Skip the cache read, still refreshing the cache entry.
+    """
+    cache = caches['topology_cache']
+    provider = get_def_provider(url, config)
+    rev_sha = provider.get_rev_sha(rev)
+    cache_key = f'{kind}-{url}-rev-sha-{rev_sha}-{entry}'
+    if not force_refresh:
+        cached = cache.get(cache_key, CACHE_MISS)
+        if cached is not CACHE_MISS:
+            return cached
+    value = read(provider, rev_sha)
+    cache.set(cache_key, value)
+    return value
+
+
 def get_def_provider(url: str, config: CrczpConfiguration) -> DefinitionProvider:
     """Return correct provider according to the repository url."""
-    git_type = git_config.get_git_type(url)
+    git_type = git_config.get_git_type(url, config)
     if git_type == GitType.GITLAB:
         return GitlabProvider(url, config)
     if git_type == GitType.GITHUB:
         return GitHubProvider(url, config)
+    if git_type == GitType.GENERIC:
+        return GenericGitProvider(url, config)
     raise exceptions.ImproperlyConfigured(
         f'Cannot determine provider type: {git_config.get_rest_server(url)} '
-        f'Supported types: gitlab, github'
+        f'Supported types: gitlab, github, generic'
     )
 
 
@@ -371,7 +433,9 @@ def validate_topology_definition(topology_definition: TopologyDefinition) -> Non
             )
 
 
-def validate_docker_containers(url: str, rev: str, config: CrczpConfiguration) -> None:
+def validate_docker_containers(
+    url: str, rev: str, config: CrczpConfiguration, *, force_refresh: bool = False
+) -> None:
     """
     Validates docker containers in relation to themselves and the topology definition (ensures that
     container_mappings contains existing containers and hosts) and that each container has either
@@ -380,10 +444,11 @@ def validate_docker_containers(url: str, rev: str, config: CrczpConfiguration) -
     :param url: URL of sandbox definition Git repository
     :param rev: Revision of the repository
     :param config: CrczpConfiguration
+    :param force_refresh: Skip the cache read of the containers and Dockerfiles and fetch fresh
     :raise: GitError if GIT error occurs, Validation error if containers are misconfigured
     """
     topology_definition = get_definition(url, rev, config)
-    containers = get_containers(url, rev, config)
+    containers = get_containers(url, rev, config, force_refresh=force_refresh)
     if not containers:
         return
     for container in containers.containers:
@@ -395,7 +460,7 @@ def validate_docker_containers(url: str, rev: str, config: CrczpConfiguration) -
             )
         if container.dockerfile:
             try:
-                get_dockerfile(url, rev, config, container.dockerfile)
+                get_dockerfile(url, rev, config, container.dockerfile, force_refresh=force_refresh)
             except exceptions.GitNotFoundError as ex:
                 raise exceptions.ValidationError(
                     f'Container {container.name} contains invalid Dockerfile path. Error: {ex}'

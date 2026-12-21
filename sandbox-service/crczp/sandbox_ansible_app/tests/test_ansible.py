@@ -53,8 +53,7 @@ class TestPrepareInventoryFile:
         assert result.to_dict() == inventory
 
     def test_create_inventory_attaches_netbird_setup_key(self, mocker, top_ins_vpn):
-        sandboxes.get_topology_instance = mocker.MagicMock()
-        sandboxes.get_topology_instance.return_value = top_ins_vpn
+        mocker.patch.object(sandboxes, 'get_topology_instance', return_value=top_ins_vpn)
 
         dir_path = mocker.MagicMock()
         sandbox = Sandbox.objects.get(pk=1)

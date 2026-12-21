@@ -1,6 +1,6 @@
 [project]
 name = "crczp-sandbox-service"
-version = "4.7.2"
+version = "4.8.0"
 description = "simplifies manipulation of OpenStack cloud platform for CyberRangeCZ Platform purposes"
 readme = "README.md"
 license = "MIT"
@@ -38,7 +38,8 @@ dependencies = [
     "kubernetes>=36.0.3,<37",
     "paramiko>=5.0.0",
     "pygithub>=2.10.0",
-    "gunicorn>=27.0.1"
+    "gunicorn>=27.0.1",
+    "dulwich>=1.2.22",
 ]
 
 [project.urls]

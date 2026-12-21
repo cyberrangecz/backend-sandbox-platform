@@ -227,16 +227,15 @@ def get_ansible_sshconfig(
 
 
 def get_topology_instance(sandbox: Sandbox) -> TopologyInstance:
-    """Get topology instance object. This function is cached."""
-    client = utils.get_terraform_client()
-    topology_definition, containers = get_topology_definition_and_containers(sandbox)
-    ti = cache.get_or_set(
-        get_cache_key(sandbox),
-        lambda: client.get_enriched_topology_instance(
+    """Get topology instance object. Cached; a cached instance makes no git call."""
+
+    def build_topology_instance() -> TopologyInstance:
+        topology_definition, containers = get_topology_definition_and_containers(sandbox)
+        return utils.get_terraform_client().get_enriched_topology_instance(
             sandbox.allocation_unit.get_stack_name(), topology_definition, containers
-        ),
-        SANDBOX_CACHE_TIMEOUT,
-    )
+        )
+
+    ti = cache.get_or_set(get_cache_key(sandbox), build_topology_instance, SANDBOX_CACHE_TIMEOUT)
     # cache.get_or_set is typed as Optional because `default` may itself be None; here the
     # default is a callable that always returns a TopologyInstance.
     return ti  # ty: ignore[invalid-return-type]
